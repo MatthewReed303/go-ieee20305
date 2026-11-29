@@ -113,6 +113,27 @@ func TestNotificationReports(t *testing.T) {
 	}
 }
 
+// failingBody is a request body whose read fails.
+type failingBody struct{}
+
+func (failingBody) Read([]byte) (int, error) { return 0, errors.New("the connection broke") }
+
+// A body that cannot be read is answered 400, and reported invalid.
+func TestNotificationBodyFails(t *testing.T) {
+	var got []client.NotificationReport
+	h, err := client.NewNotificationHandler(func(context.Context, *ieee20305.Notification) error { return nil }, client.NotificationConfig{
+		OnNotification: func(r client.NotificationReport) { got = append(got, r) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/n", failingBody{}))
+	if w.Code != http.StatusBadRequest || len(got) != 1 || got[0].Outcome != client.NotificationInvalid || got[0].Err == nil {
+		t.Errorf("%d, reports %+v", w.Code, got)
+	}
+}
+
 // An Authorize that allows after its request ended refuses; one that
 // panics or ends its goroutine passes nothing on, and is reported as not
 // answered.

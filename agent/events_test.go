@@ -302,3 +302,14 @@ func TestBestProgramWithoutControls(t *testing.T) {
 		t.Errorf("best DERProgram %v, want /derp/1 (primacy 1 over 5)", hrefOf(a.loops[DER].best))
 	}
 }
+
+// A ResponseError says the status it answers with, and why.
+func TestResponseError(t *testing.T) {
+	why := errors.New("the user opted out")
+	if e := (&ResponseError{Status: schedule.ResponseOptOut, Err: why}); !errors.Is(e, why) || e.Error() != "agent: answered with Response status 4: the user opted out" {
+		t.Errorf("%v", e)
+	}
+	if e := (&ResponseError{Status: schedule.ResponseRejectedNotApplicable}); e.Unwrap() != nil || e.Error() != "agent: answered with Response status 254" {
+		t.Errorf("%v", e)
+	}
+}

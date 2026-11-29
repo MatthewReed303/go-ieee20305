@@ -30,10 +30,15 @@ func TestDERHandlerFailureResponses(t *testing.T) {
 	for _, mode := range []string{"error", "panic", "opt out"} {
 		t.Run(mode, func(t *testing.T) {
 			d := newDERSite(t)
-			var calls, done atomic.Int32
+			// ended is set once the handler was called for the end of the
+			// control, which it saw received and started.
+			var ended atomic.Bool
 			a, lfdi := newAgent(t, d.env, "device-1", agent.Config{OnDERControl: func(_ context.Context, tr schedule.Transition) error {
-				calls.Add(1)
-				defer done.Add(1)
+				defer func() {
+					if tr.To == schedule.Completed && !tr.Received() {
+						ended.Store(true)
+					}
+				}()
 				if tr.Received() {
 					return nil
 				}
@@ -50,10 +55,10 @@ func TestDERHandlerFailureResponses(t *testing.T) {
 			}})
 			d.device(t, lfdi)
 			prog := d.program(t, 1)
-			d.control(t, prog, 1, time.Now(), 1)
+			// Late enough that the agent receives it before it starts.
+			d.control(t, prog, 1, time.Now().Add(2*time.Second), 1)
 			run(t, a)
-			// Received, Active and Completed.
-			eventually(t, "the transitions", func() bool { return done.Load() >= 3 })
+			eventually(t, "the end of the control", ended.Load)
 			want := []uint8{schedule.ResponseReceived}
 			if mode == "opt out" {
 				want = []uint8{schedule.ResponseReceived, schedule.ResponseOptOut, schedule.ResponseCompleted}
@@ -85,7 +90,7 @@ func TestDERHandlerGoexit(t *testing.T) {
 	}})
 	d.device(t, lfdi)
 	prog := d.program(t, 1)
-	d.control(t, prog, 1, time.Now().Add(500*time.Millisecond), 1)
+	d.control(t, prog, 1, time.Now().Add(2*time.Second), 1)
 	d.control(t, prog, 2, time.Now().Add(time.Hour), 60)
 	done := run(t, a)
 	eventually(t, "the transitions after the Goexit", func() bool { return calls.Load() >= 4 })

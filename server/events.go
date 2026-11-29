@@ -349,7 +349,9 @@ func (s *Server) createResponse(ctx context.Context, r *Request) (string, error)
 	// The callback runs after the lock of the list: it may be slow, or post
 	// a Response itself.
 	if created && s.cfg.OnResponse != nil {
-		callback.Do(s.log, "Config.OnResponse", func() { s.cfg.OnResponse(ctx, href, r.Doc) })
+		// One that panics is logged by Do; the Response is stored, and
+		// answered as such.
+		_ = callback.Do(s.log, "Config.OnResponse", func() { s.cfg.OnResponse(ctx, href, r.Doc) })
 	}
 	return href, nil
 }
