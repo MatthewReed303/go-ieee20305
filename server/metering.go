@@ -384,6 +384,13 @@ func (s *Server) linkFrom(ctx context.Context, href, field, to string) error {
 // the FlowReservationResponse the server grants, or nil for none (the
 // device gets no response). The server sets the href, mRID, subject,
 // creationTime and EventStatus of the response.
+//
+// It is delegated: what a device is granted is the application's to
+// decide, and GrantAll grants everything. It is called on the request's
+// goroutine with the request's context, after the server stored the
+// request (and after Config.Authorizer allowed the POST). An error answers
+// as a hook's does (500 unless it is an *HTTPError or a sentinel), and the
+// request stays stored without a response.
 type FlowPolicy func(ctx context.Context, lfdi string, req *ieee20305.FlowReservationRequest) (*ieee20305.FlowReservationResponse, error)
 
 // GrantAll is the FlowPolicy that grants every request in full.

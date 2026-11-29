@@ -185,7 +185,10 @@ type NotificationConfig struct {
 	Authorize        func(r *http.Request) error // by the peer's certificate, say
 	MaxBytes         int64
 	MaxSubscriptions int // the subscriptions whose last notification is remembered
+	OnNotification   func(NotificationReport) // each request answered
 }
+type NotificationReport struct { RemoteAddr, Subscription string; Status int; Outcome NotificationOutcome; Err error }
+type NotificationOutcome int // NotificationTaken, NotificationDuplicate, NotificationRefused, ..., NotificationNotAnswered
 ```
 
 The handler passes on a notification only when its content is new, and
@@ -195,6 +198,7 @@ answers a failed `handle` with 500 so that the server retries.
 
 `Metrics` (`OnRequest`, `OnResponse`, `OnError`), the optional
 `AttemptMetrics` (`OnRetry`), and `NopMetrics` to embed.
+`Client.MetricsExtensions()` says whether `AttemptMetrics` was found.
 
 ## Package `agent`
 
@@ -227,10 +231,14 @@ func (a *Agent) Close()                          // ends Run (ErrClosed); may be
 | `Clock`, `Seed` | The clock of scheduling, and the seed of randomization |
 | `MaxEvents` | The events kept of a function set: 1000 when zero, no bound when negative |
 | `NotificationAuthorize` | Decides whether the `NotificationHandler` takes a request (`client.NotificationConfig.Authorize`): accept only the server's certificate, say |
+| `OnNotification` | Each request the `NotificationHandler` answered (`client.NotificationReport`) |
 | `Metrics`, `Logger` | Plug points |
 
 The agent posts the Responses events ask for (received, started,
-completed, superseded, cancelled), and retries those that fail. The
+completed, superseded, cancelled), and retries those that fail. After a
+handler that failed it posts none that says the device started or
+completed the event; a handler that returns `&agent.ResponseError{Status: ...}`
+answers with that status (an opt-out or a rejection). The
 functions of `Config` and the `Metrics` may call the agent, `Close`
 included; one that does not return normally is logged and treated as
 failed ([OBSERVABILITY.md](OBSERVABILITY.md#callbacks)).
@@ -261,7 +269,8 @@ func New(cfg Config) (*Server, error)
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request)
 func (s *Server) Admin() *Admin
 func (s *Server) Store() Store
-func (s *Server) Stats() Stats  // RefusedResources: creations refused beyond MaxDeviceResources
+func (s *Server) Stats() Stats  // RefusedResources, TrimmedResources, RefusedNotificationURIs
+func (s *Server) MetricsExtensions() MetricsExtensions // the optional Metrics found: Notification, Event
 func (s *Server) Close() error  // nil; may be called twice, at once, and from a Metrics method
 ```
 
@@ -278,7 +287,10 @@ func (s *Server) Close() error  // nil; may be called twice, at once, and from a
 | `EnableDiscouraged`, `Disable`, `ClientLists` | Methods beyond, or short of, the WADL's conformance |
 | `NotificationClient`, `NotificationURIAllowed`, `NotificationWorkers`, `NotificationRetry`, `NotificationCancelAfter` | Subscriptions: the client of the notifier (`NewNotificationClient`), the guard of the URIs devices choose (`DefaultNotificationURIAllowed`), and delivery |
 | `EventClock`, `EventRetention` | The clock of the event lifecycle, and how long ended events stay |
-| `OnResponse` | Each Response, once |
+| `OnResponse` | Each Response, once stored, before the answer |
+| `Authorizer` | `func(ctx, *AuthorizationRequest) error`: the application's own refusals, on top of the server's checks, before any effect; asked per request and per notification ([SECURITY.md](SECURITY.md#decision-points)) |
+| `OnAuthorization` | Each `AuthorizationDecision` of the `Authorizer` (needs one) |
+| `OnRequestDone` | Each `RequestReport`: a request the server answered, or did not ([OBSERVABILITY.md](OBSERVABILITY.md#facts)) |
 | `FlowPolicy` | Answers FlowReservationRequests (`GrantAll`) |
 | `MaxListItems` | The cap of the lists devices post to, per device in lists of every client: 1000 when zero |
 | `MaxDeviceResources` | The cap of the resources one device owns: 100 times `MaxListItems` when zero, none when negative; beyond it a client's request that creates one is answered 403 |
@@ -303,12 +315,26 @@ The operator's API, beside what devices see.
 
 `Role` is `RoleDevice`, `RoleAggregator` or `RoleOperator`. `ErrNoNode`
 matches `ieee20305.ErrNotFound`. A hook's error may be an `*HTTPError`, or
-a sentinel the server answers with its status.
+a sentinel the server answers with its status; so may an `Authorizer`'s
+([ERRORS.md](ERRORS.md#the-authorizer)).
+
+### Decisions and facts
+
+```go
+type Authorizer func(ctx context.Context, req *AuthorizationRequest) error
+type AuthorizationRequest struct { ID uint64; Principal Principal; RemoteAddr, Method, Href, Resource, Owner string; Query Query; Doc any; Subscription string }
+type AuthorizationDecision struct { ID uint64; Subscription string; LFDI security.LFDI; Role Role; RemoteAddr, Method, Href, Resource string; Outcome DecisionOutcome; Status int; Err error }
+type DecisionOutcome int  // DecisionAllowed, DecisionRefused, DecisionFailed, DecisionEnded
+type RequestReport struct { ID uint64; RemoteAddr string; LFDI security.LFDI; Identified bool; Role Role; Method, Path, Resource string; Status int; Outcome RequestOutcome; Err error; Duration time.Duration }
+type RequestOutcome int   // OutcomeAnswered, OutcomeNoCertificate, ..., OutcomeNotAnswered
+var ErrDecisionEnded error // matches ieee20305.ErrUnavailable: answered 503
+```
 
 ### Metrics
 
 `Metrics` (`OnRequest`, `OnResponse`), the optional `NotificationMetrics`
-and `EventMetrics`, and `NopMetrics`.
+and `EventMetrics`, and `NopMetrics`. A wrapper must forward the optional
+ones itself; `Server.MetricsExtensions` says which were found.
 
 ## Package `security`
 

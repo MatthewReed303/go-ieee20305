@@ -241,12 +241,25 @@ type Config struct {
 	// client.NotificationConfig.Authorize): accept only the server's
 	// certificate, say. An error answers 403.
 	NotificationAuthorize func(r *http.Request) error
+	// OnNotification, when set, receives each request the
+	// NotificationHandler answered (see client.NotificationConfig): a
+	// notification taken, a duplicate, a refusal of NotificationAuthorize,
+	// a body refused. A notification of a subscription that is not the
+	// agent's is taken and ignored.
+	OnNotification func(client.NotificationReport)
 	// OnDERControl is called with every transition of the DERControls of
 	// the device's DERPrograms: their receipt, start, end, cancellation
 	// and supersession, as a schedule.Scheduler with randomization and
-	// DER conflicts works them out. The agent posts the Responses the
-	// controls ask for, also when the handler returns an error, which it
-	// logs.
+	// DER conflicts works them out. It decides what the device does with
+	// a control of the server, and the agent posts the Responses the
+	// control asks for from what it returns: after nil, the Response of
+	// the transition (received, started, completed, cancelled,
+	// superseded); after a *ResponseError, a Response of its status (an
+	// opt-out or a rejection, say); after another error, a panic or
+	// runtime.Goexit, which it logs, none that says the device started or
+	// completed the event, and the others. Each transition is a call: the
+	// agent keeps no grant, and the handler decides again at the start of
+	// an event it was told of at its receipt.
 	OnDERControl func(ctx context.Context, t schedule.Transition) error
 	// OnEndDeviceControl, OnTextMessage, OnTimeTariffInterval and
 	// OnSupplyInterruptionOverride are called with the transitions of the
@@ -300,7 +313,7 @@ type Config struct {
 
 Config configures an Agent.
 
-The functions of the application in it are called on these goroutines: OnAssignments, OnFile and OnDefaultDERControl on that of Start or Run, during a poll; the handler of the events of a function set on a goroutine of the agent, one per function set, one transition at a time; Readings on another goroutine of Run. The agent waits for each: the poll for those it calls during a poll, the next transition and the Responses of a function set for its handler. Those of a poll, and Readings, get the context of Start or of Run, which also ends when the agent is closed; a handler of events gets one that ends when the agent is closed. They may call the methods of the Agent, Close included (see Close). One that does not return normally is stopped there: the agent logs that at Error level with the stack, and goes on as if the function had returned an error.
+The functions of the application in it are called on these goroutines: OnAssignments, OnFile and OnDefaultDERControl on that of Start or Run, during a poll; the handler of the events of a function set on a goroutine of the agent, one per function set, one transition at a time; Readings on another goroutine of Run. The agent waits for each: the poll for those it calls during a poll, the next transition and the Responses of a function set for its handler. Those of a poll, and Readings, get the context of Start or of Run, which also ends when the agent is closed; a handler of events gets one that ends when the agent is closed. They may call the methods of the Agent, Close included (see Close). One that does not return normally is stopped there: the agent logs that at Error level with the stack, and goes on as if the function had returned an error. A handler of events that calls runtime.Goexit ends the goroutine that calls it: the agent answers its transition as after an error, logs it, and calls the handler of the next transition on a new goroutine. A function of a poll that calls runtime.Goexit ends the goroutine of Start or Run, which the agent logs; Run's deferred Close still runs.
 
 ### type FunctionSet
 
@@ -374,6 +387,29 @@ func (NopMetrics) OnPoll(time.Duration, error)
 
 ```go
 func (NopMetrics) OnResponse(FunctionSet, uint8, error)
+```
+
+### type ResponseError
+
+```go
+type ResponseError struct {
+	Status uint8
+	Err    error
+}
+```
+
+ResponseError is an error a handler of events returns to answer its transition with a Response of Status, in place of the one the transition calls for: schedule.ResponseOptOut, ResponseRejectedNotApplicable or ResponseRejectedInvalid, say, for a control the device does not carry out. The agent posts it when the transition calls for a Response at all (schedule.ResponseRequired). Err, if any, says why, for the log.
+
+#### func (ResponseError) Error
+
+```go
+func (e *ResponseError) Error() string
+```
+
+#### func (ResponseError) Unwrap
+
+```go
+func (e *ResponseError) Unwrap() error
 ```
 
 ### type State

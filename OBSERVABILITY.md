@@ -50,7 +50,12 @@ Each package has its own `Metrics` interface. The methods are synchronous,
 called from the goroutines doing the work: they must be safe for
 concurrent use, quick, and must not block. Embed the package's `NopMetrics`
 to implement only some. Optional interfaces extend them, and are found by
-type assertion.
+type assertion: a wrapper of a `Metrics` must implement and forward them
+itself, since a struct that embeds the `Metrics` interface implements
+none. `Server.MetricsExtensions()` and `Client.MetricsExtensions()` say
+which ones the library found; assert them at compile time in your
+adapter (`var _ server.EventMetrics = promServer{}`), as
+`examples/observability` does.
 
 ### `client.Metrics`
 
@@ -82,7 +87,10 @@ OnEventTransition(element string, from, to schedule.Status)
 `resource` is the WADL resource ID of the request's target, such as
 `EndDeviceList` (`""` for a path the server does not have). There are a few
 hundred at most, so it can be a label as it is. A notification is reported
-once its delivery ends, after retries.
+once its delivery ends, after retries. `status` is 0 for a request the
+server did not answer: its handling (a hook, the `Store`, the
+`Authorizer`) panicked or called `runtime.Goexit` before anything was
+written, and net/http closed the connection.
 
 ### `agent.Metrics`
 
@@ -100,7 +108,7 @@ What a limit leaves out is counted where it happens, and read on demand:
 |---|---|
 | `Agent.EventStats(fs)` | `Refused`: the events of the polls the agent left out beyond `Config.MaxEvents`. `Coalesced`, `Dropped`: the transitions a handler did not get because it had fallen behind |
 | `Scheduler.Stats()` | the same, for one `schedule.Scheduler` |
-| `Server.Stats()` | `RefusedResources`: the resources clients were refused beyond `Config.MaxDeviceResources` |
+| `Server.Stats()` | `RefusedResources`: the resources clients were refused beyond `Config.MaxDeviceResources`. `TrimmedResources`: the items of lists clients post to that the server deleted to keep `Config.MaxListItems`. `RefusedNotificationURIs`: the notificationURIs `Config.NotificationURIAllowed` refused, at a POST or PUT and before deliveries |
 
 ### A Prometheus adapter, in your code
 
@@ -117,6 +125,33 @@ func (m promServer) OnResponse(method, resource string, status int, d time.Durat
 srv, err := server.New(server.Config{Metrics: promServer{requests: ...}})
 ```
 
+## Facts
+
+Besides the aggregate metrics, the server and the notification handler
+report each request as a typed fact, keyed so that the facts of one
+request can be joined. Each is reported once its stage is done, and says
+nothing of a later one. A fact callback that panics is stopped and logged;
+it changes no answer.
+
+| Callback | Stage | Key | Says |
+|---|---|---|---|
+| `server.Config.OnAuthorization(AuthorizationDecision)` | the `Authorizer` decided, before the server handles the request | `ID` (that of the request), or `Subscription` for a notification | `Outcome`: allowed, refused, failed (a panic or Goexit), ended (allowed too late); `Status` of the refusal; `Err`; the client's `LFDI` and `Role` |
+| `server.Config.OnRequestDone(RequestReport)` | the server handed its answer to the `http.ResponseWriter`, or wrote none | `ID`, from 1 since `New`, and the client's `LFDI` when `Identified` | `Status` (0 for none), `Outcome` (answered, no certificate, not found, invalid, too large, forbidden, resource limit, notification URI, refused, decision ended, closed, failed, not answered, ...), `Resource`, `Err`, `Duration` |
+| `server.Config.OnResponse(ctx, href, doc)` | a Response of a device was stored, before the answer | `href` | the Response document |
+| `client.NotificationConfig.OnNotification(NotificationReport)`, `agent.Config.OnNotification` | the handler answered a request | `Subscription` (the Notification's subscriptionURI, once decoded), `RemoteAddr` | `Outcome`: taken, duplicate, refused, ended, method not allowed, unsupported type, too large, invalid, not taken, not answered; `Status`; `Err` |
+
+`ID` and `LFDI` are keys, not metric labels: use `Outcome`, `Method` and
+`Resource` as labels. A status below 400 says the server changed its
+resources, not that the client received the answer or a device acted on
+it. Without these callbacks nothing is built: the unset path allocates
+as before (`TestServeHTTP_AllocationBudgetUnset`,
+`TestNotificationHandler_AllocationBudgetUnset`).
+
+The agent reports what it posts: `agent.Metrics.OnResponse` with the
+status of each Response. A handler that failed gets no Response that says
+the device started or completed the event; one that returns an
+`*agent.ResponseError` gets a Response of its status.
+
 ## Callbacks
 
 The library calls code of the application on goroutines of its own. What
@@ -129,6 +164,8 @@ each may do:
 | `agent.Config.Readings` | the metering goroutine of `Run` | the next post of readings waits | yes |
 | `agent.Metrics` | `OnPoll`: the goroutine of `Run`. `OnEvent`, `OnResponse`: the goroutine of the handler | as for the handler | yes, as for the handler |
 | `server.Metrics.OnRequest`, `OnResponse` | the goroutine `net/http` serves the request on | the request waits | yes |
+| `server.Config.Authorizer`, `OnAuthorization`, `OnRequestDone`, `OnResponse`, `NotificationURIAllowed` | the goroutine `net/http` serves the request on; for a notification, the goroutine that delivers it | the request, or that subscription, waits | yes: an `Authorizer` that allows after it refuses (`ErrDecisionEnded`) |
+| `client.NotificationConfig.Authorize`, `OnNotification` | the goroutine `net/http` serves the notification on | the notification waits | n/a |
 | `server.NotificationMetrics` | the goroutine that delivers the notifications of the subscription | that subscription waits | yes: that `Close` does not wait for the deliveries |
 | `server.EventMetrics` | the one goroutine that writes the states of the events | no other state is written | yes: that `Close` does not wait for it |
 | `client.Metrics`, `client.AttemptMetrics` | the goroutine of the call of the client | the call waits | n/a |
@@ -139,8 +176,15 @@ is stopped where the library calls it. The library logs that at Error
 level, as `<callback> did not return normally: <value>` followed by the
 stack of the goroutine, once it holds none of its locks, and goes on: a
 handler or a function of a poll as if it had returned an error (the poll
-fails and is tried again; the Response of the event is still posted), a
-`Metrics` method as if it had returned. A `Logger` method that does not
+fails and is tried again; of the Responses of the event, those that do
+not say the device started or completed it are posted), a `Metrics`
+method as if it had returned. An event handler, an `EventMetrics` method
+or a `NotificationURIAllowed` on a notifier's goroutine that calls
+`runtime.Goexit` ends that goroutine; the library goes on, with the next
+transition, state or change, on another. A server's `Authorizer` that
+panics refuses with 500; a fact callback (`OnAuthorization`,
+`OnRequestDone`, `OnResponse`, `OnNotification`) that panics is stopped
+and changes no answer. A `Logger` method that does not
 return normally loses its entry. Other code the application gives the
 library (a `Store`, `Hooks`, a `FlowPolicy`, a `RetryPolicy`, a `Clock`, a
 `PacketTransport`) is not stopped: it must return.

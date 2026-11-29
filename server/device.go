@@ -336,7 +336,7 @@ func (s *Server) room(ctx context.Context, owner string, n int) error {
 	}
 	if have > s.maxOwned-n {
 		s.refused.Add(1)
-		return httpError(http.StatusForbidden, "device %s owns %d resources, of at most %d (Config.MaxDeviceResources)", owner, have, s.maxOwned)
+		return &HTTPError{Status: http.StatusForbidden, Err: fmt.Errorf("%w: device %s owns %d resources, of at most %d", errResourceLimit, owner, have, s.maxOwned)}
 	}
 	return nil
 }
@@ -415,6 +415,8 @@ func (s *Server) trim(ctx context.Context, list *Node, owner string) {
 		}
 		if err != nil && !errors.Is(err, ErrNoNode) {
 			s.log.Warnf("trimming %s: deleting %s: %v", list.Href, m.Href, err)
+		} else if err == nil {
+			s.trimmed.Add(1)
 		}
 	}
 }

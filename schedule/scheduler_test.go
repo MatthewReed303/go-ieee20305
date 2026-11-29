@@ -681,7 +681,11 @@ func TestSystemClockScheduler(t *testing.T) {
 	ch, stop := s.Subscribe()
 	defer stop()
 	now := time.Now()
-	s.Upsert(Event{MRID: "A", Start: now.Add(20 * time.Millisecond), Duration: 20 * time.Millisecond})
+	// Margins a loaded machine (-race, -count=2, every package at once)
+	// keeps: a scheduler that wakes after the end reports the event
+	// completed without active, as it should, which is not what this test
+	// is about.
+	s.Upsert(Event{MRID: "A", Start: now.Add(300 * time.Millisecond), Duration: 300 * time.Millisecond})
 	var got []Status
 	timeout := time.After(10 * time.Second)
 	for len(got) < 3 {

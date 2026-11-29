@@ -29,6 +29,16 @@ type Request struct {
 // Hooks are the handling of a resource beyond what the server does for any
 // resource. A nil hook leaves the default. A hook that returns an
 // *HTTPError answers with its status.
+//
+// A hook is a handler, not a decision point: it replaces the handling of
+// its method, the built-in one included (the Registration of a device,
+// say, which only an operator may change), with the access control of
+// changes that handling does. A Create, Update or Delete hook decides
+// itself who may change what (Request.Principal). What the server checks
+// before any handling still applies: the client certificate, that the
+// client may read the resource, the method, the query, the document, and
+// Config.Authorizer. To restrict requests without replacing their
+// handling, use Config.Authorizer.
 type Hooks struct {
 	// Get returns the document of the resource, computed rather than
 	// stored, such as Time.

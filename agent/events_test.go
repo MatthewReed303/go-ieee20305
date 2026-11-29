@@ -201,7 +201,7 @@ func TestRespond(t *testing.T) {
 		"empty replyTo":    &ieee20305.DERControl{},
 		"unexported field": &struct{ replyTo *string }{&replyTo},
 	} {
-		if err := a.respond(ctx, der, received(v)); err != nil {
+		if err := a.respond(ctx, der, received(v), nil); err != nil {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
@@ -211,7 +211,7 @@ func TestRespond(t *testing.T) {
 		func() any { return &struct{ Response int }{} },
 	} {
 		set := &eventSet{fs: DER, response: doc}
-		if err := a.respond(ctx, set, received(control(ieee20305.HexBinary8{schedule.RespondReceived}))); err != nil {
+		if err := a.respond(ctx, set, received(control(ieee20305.HexBinary8{schedule.RespondReceived})), nil); err != nil {
 			t.Error(err)
 		}
 	}
@@ -220,7 +220,7 @@ func TestRespond(t *testing.T) {
 	}
 
 	// A Response.
-	if err := a.respond(ctx, der, received(control(ieee20305.HexBinary8{schedule.RespondReceived}))); err != nil {
+	if err := a.respond(ctx, der, received(control(ieee20305.HexBinary8{schedule.RespondReceived})), nil); err != nil {
 		t.Fatal(err)
 	}
 	if f.count("POST /rsp") != 1 || a.State().Responses != 1 {
@@ -229,12 +229,12 @@ func TestRespond(t *testing.T) {
 
 	// Refused for good: dropped.
 	f.failWith("POST /rsp", 400)
-	if err := a.respond(ctx, der, received(control(ieee20305.HexBinary8{schedule.RespondReceived}))); err == nil {
+	if err := a.respond(ctx, der, received(control(ieee20305.HexBinary8{schedule.RespondReceived})), nil); err == nil {
 		t.Fatal("a refused Response")
 	}
 	// Failing: kept, and posted at the next poll.
 	f.failWith("POST /rsp", 503)
-	if err := a.respond(ctx, der, received(control(ieee20305.HexBinary8{schedule.RespondReceived}))); err == nil {
+	if err := a.respond(ctx, der, received(control(ieee20305.HexBinary8{schedule.RespondReceived})), nil); err == nil {
 		t.Fatal("a failed Response")
 	}
 	if len(a.pending) != 1 {
@@ -249,7 +249,7 @@ func TestRespond(t *testing.T) {
 	// No more than maxPending kept.
 	f.failWith("POST /rsp", 503)
 	a.pending = make([]pendingResponse, maxPending)
-	if err := a.respond(ctx, der, received(control(ieee20305.HexBinary8{schedule.RespondReceived}))); err == nil {
+	if err := a.respond(ctx, der, received(control(ieee20305.HexBinary8{schedule.RespondReceived})), nil); err == nil {
 		t.Fatal("a failed Response")
 	}
 	if len(a.pending) != maxPending {
@@ -300,5 +300,16 @@ func TestBestProgramWithoutControls(t *testing.T) {
 	}
 	if p, _ := a.loops[DER].best.(*ieee20305.DERProgram); p == nil || p.GetHref() != "/derp/1" {
 		t.Errorf("best DERProgram %v, want /derp/1 (primacy 1 over 5)", hrefOf(a.loops[DER].best))
+	}
+}
+
+// A ResponseError says the status it answers with, and why.
+func TestResponseError(t *testing.T) {
+	why := errors.New("the user opted out")
+	if e := (&ResponseError{Status: schedule.ResponseOptOut, Err: why}); !errors.Is(e, why) || e.Error() != "agent: answered with Response status 4: the user opted out" {
+		t.Errorf("%v", e)
+	}
+	if e := (&ResponseError{Status: schedule.ResponseRejectedNotApplicable}); e.Unwrap() != nil || e.Error() != "agent: answered with Response status 254" {
+		t.Errorf("%v", e)
 	}
 }

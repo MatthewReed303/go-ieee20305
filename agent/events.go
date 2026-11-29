@@ -4,11 +4,14 @@ package agent
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"reflect"
 	"sync/atomic"
 	"time"
 
 	ieee20305 "github.com/otfabric/go-ieee20305"
+	"github.com/otfabric/go-ieee20305/internal/callback"
 	"github.com/otfabric/go-ieee20305/internal/goid"
 	"github.com/otfabric/go-ieee20305/schedule"
 )
@@ -391,28 +394,92 @@ func hrefOf(v any) string {
 
 // runLoop passes the transitions of the events of l to the handler and
 // posts the Responses they ask for, until the scheduler closes. A handler
-// that does not return normally is logged (call), and the Response of its
-// transition is posted as after a handler that fails.
+// that does not return normally is logged (call), and its transition is
+// answered as after a handler that fails. One that ends the goroutine
+// (runtime.Goexit) is answered so as well, and runLoop goes on on a new
+// goroutine, so that the later transitions of the function set are
+// handled.
 func (a *Agent) runLoop(l *eventLoop, ch <-chan schedule.Transition) {
-	defer close(l.done)
+	ended := false
+	defer func() {
+		if ended {
+			close(l.done)
+			return
+		}
+		go a.runLoop(l, ch)
+	}()
 	l.gid.Store(goid.ID())
 	handle := l.set.handler(&a.cfg)
 	for t := range ch {
-		ctx := a.ctx
-		a.cfg.Metrics.OnEvent(l.set.fs, t)
-		if handle != nil {
-			if err := a.call(l.set.name, func() error { return handle(ctx, t) }); err != nil {
-				a.log.Warnf("%v: the handler of event %s failed: %v", l.set.fs, t.Event.MRID, err)
-			}
+		a.handle(l, handle, t)
+	}
+	ended = true
+}
+
+// handle passes the transition t to the handler of l, and posts the
+// Response t asks for, also when the handler ends the goroutine.
+func (a *Agent) handle(l *eventLoop, handle func(context.Context, schedule.Transition) error, t schedule.Transition) {
+	ctx := a.ctx
+	a.cfg.Metrics.OnEvent(l.set.fs, t)
+	if handle == nil {
+		a.answer(ctx, l.set, t, nil)
+		return
+	}
+	returned := false
+	var err error
+	defer func() {
+		if !returned {
+			// call logged it.
+			err = &callback.Error{Callback: l.set.name, Value: "runtime.Goexit"}
 		}
-		if err := a.respond(ctx, l.set, t); err != nil {
-			a.log.Warnf("%v: posting a Response to event %s failed: %v", l.set.fs, t.Event.MRID, err)
+		if err != nil {
+			a.log.Warnf("%v: the handler of event %s failed: %v", l.set.fs, t.Event.MRID, err)
 		}
+		a.answer(ctx, l.set, t, err)
+	}()
+	err = a.call(l.set.name, func() error { return handle(ctx, t) })
+	returned = true
+}
+
+// answer posts the Response the transition t calls for, given the error of
+// its handler, and logs a failure.
+func (a *Agent) answer(ctx context.Context, set *eventSet, t schedule.Transition, handled error) {
+	if err := a.respond(ctx, set, t, handled); err != nil {
+		a.log.Warnf("%v: posting a Response to event %s failed: %v", set.fs, t.Event.MRID, err)
 	}
 }
 
-// respond posts the Response the transition t calls for.
-func (a *Agent) respond(ctx context.Context, set *eventSet, t schedule.Transition) error {
+// ResponseError is an error a handler of events returns to answer its
+// transition with a Response of Status, in place of the one the transition
+// calls for: schedule.ResponseOptOut, ResponseRejectedNotApplicable or
+// ResponseRejectedInvalid, say, for a control the device does not carry
+// out. The agent posts it when the transition calls for a Response at all
+// (schedule.ResponseRequired). Err, if any, says why, for the log.
+type ResponseError struct {
+	Status uint8
+	Err    error
+}
+
+func (e *ResponseError) Error() string {
+	if e.Err != nil {
+		return fmt.Sprintf("agent: answered with Response status %d: %v", e.Status, e.Err)
+	}
+	return fmt.Sprintf("agent: answered with Response status %d", e.Status)
+}
+
+func (e *ResponseError) Unwrap() error { return e.Err }
+
+// acted reports whether a Response status says that the device carried out
+// the event (it started, or completed it): one the agent does not post
+// after a handler that failed.
+func acted(status uint8) bool {
+	return status == schedule.ResponseStarted || status == schedule.ResponseCompleted
+}
+
+// respond posts the Response the transition t calls for, given the error
+// handled of its handler: the status of a *ResponseError it returned, and
+// else, after a failure, none that says the device carried out the event.
+func (a *Agent) respond(ctx context.Context, set *eventSet, t schedule.Transition, handled error) error {
 	if set.response == nil {
 		return nil
 	}
@@ -431,6 +498,12 @@ func (a *Agent) respond(ctx context.Context, set *eventSet, t schedule.Transitio
 	}
 	send, status := schedule.ResponseRequired(flags, t)
 	if !send {
+		return nil
+	}
+	if re, ok := errors.AsType[*ResponseError](handled); ok {
+		status = re.Status
+	} else if handled != nil && acted(status) {
+		a.log.Warnf("%v: no Response %d to event %s: its handler failed", set.fs, status, t.Event.MRID)
 		return nil
 	}
 	doc := set.response()

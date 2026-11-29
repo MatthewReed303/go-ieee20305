@@ -5,6 +5,59 @@ tag, GitHub release). The section of the version below, up to the `---` that
 ends it, is the release's notes. Before v1.0.0 a minor release may change the
 API.
 
+## v0.9.0
+
+**Date:** 2026-11-29
+**Previous release:** v0.8.0
+
+### Summary
+
+Decision points and facts (otfabric/engineering policy 1.7, SEC-R02 and
+OBS-R02). The server takes a supplemental `Authorizer`, asked before
+every request and every notification, and reports each decision and each
+request as a typed, keyed fact. The client's notification handler reports
+each request it answers. A failing callback no longer changes what the
+library says or does: an unanswered request reports status 0, and an
+agent whose handler failed posts no Response that says the device carried
+out the event. The API changes are additions only; two behaviour changes
+are listed under Breaking.
+
+### Added
+
+- server: `Config.Authorizer` (`Authorizer`, `AuthorizationRequest`): the application's own refusals, on top of the server's checks and before any effect, for each request and each notification. Its error selects the status (an `*HTTPError`, or a sentinel: 404 for `ErrNotFound`, and so on; 403 by default). A panic refuses with 500, a `runtime.Goexit` answers nothing, and one that allows after `Close` or after its request ended refuses with `ErrDecisionEnded` (503). A refused notification cancels its subscription.
+- server: `Config.OnAuthorization` receives each `AuthorizationDecision` (allowed, refused, failed, ended), keyed by the request's `ID`; `New` refuses it without an `Authorizer`.
+- server: `Config.OnRequestDone` receives a `RequestReport` for each request: its `ID`, the client's `LFDI` and `Role`, the resource, the status (0 for none), a `RequestOutcome`, the error and the duration.
+- server: `Server.MetricsExtensions` says which optional `Metrics` interfaces the server found; `Stats.TrimmedResources` and `Stats.RefusedNotificationURIs`.
+- client: `NotificationConfig.OnNotification` receives a `NotificationReport` (outcome, status, subscription, error) for each request the handler answers; `Client.MetricsExtensions`.
+- agent: `ResponseError`: a handler of events returns it to answer its transition with a Response of its status (an opt-out, a rejection). `Config.OnNotification` forwards the reports of the `NotificationHandler`.
+- Docs: the decision points, what each is told of the peer and how it was established (SECURITY.md); the facts and their stages (OBSERVABILITY.md); what the decision points do not cover (LIMITATIONS.md).
+
+### Changed
+
+- client: a `NotificationConfig.Authorize` that allows after the request ended refuses with 503.
+- server: `Config.NotificationURIAllowed` that panics refuses the URI, on a request and before a notification, and is logged.
+- The examples assert at compile time that their `Metrics` implement the optional interfaces; `examples/server` shows an `Authorizer`.
+- CI: otfabric/engineering policy 1.7, otfabric-policy v1.7.0.
+
+### Breaking
+
+No API change is incompatible (gorelease against v0.8.0: compatible additions only). Two behaviours change:
+
+- agent: after an event handler that returned an error, panicked or called `runtime.Goexit`, the agent no longer posts a Response of status 2 (started) or 3 (completed) for that transition; the other Responses (received, cancelled, superseded, rejected expired) are posted as before. A device that wants the server to see a status after a failure returns an `*agent.ResponseError`.
+- server: `Metrics.OnResponse` reports status 0, not 200, for a request whose handling panicked or ended its goroutine before anything was written (net/http then closes the connection).
+
+Consumers (otfabric/engineering `audit/dependency-graph.md`): ieee20305ctl and ieee20305-interop's own adapter. Their event handlers return nil, so the first change does not reach them; ieee20305ctl's server metrics log status 0 only for requests it did not answer. Neither needs a code change to take v0.9.0.
+
+### Fixed
+
+- server: a hook or the `Store` that panicked or ended its goroutine was reported to `Metrics.OnResponse` as answered with 200.
+- server: a `Config.OnResponse` that panicked lost the answer of a Response that was stored; it is stopped and logged.
+- server: a `NotificationURIAllowed` that panicked on the notifier's goroutine ended the process, and one that called `runtime.Goexit` stopped the notifications of its subscription for good.
+- server: an `EventMetrics.OnEventTransition` that called `runtime.Goexit` stopped the writing of event states; the transition is written and the writer goes on.
+- agent: an event handler that called `runtime.Goexit` stopped its function set; the agent answers that transition and handles the next.
+
+---
+
 ## v0.8.0
 
 **Date:** 2026-11-15

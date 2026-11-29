@@ -72,7 +72,11 @@ type Config struct {
 	// PeerCertificates returns the certificate chain of the client of a
 	// request: by default r.TLS.PeerCertificates. A TLS stack whose
 	// connections are not *crypto/tls.Conn (such as the CCM_8 module)
-	// supplies its own.
+	// supplies its own. It is delegated: the server takes the first
+	// certificate of the chain as the client's identity (its LFDI), so it
+	// must return only a chain the TLS layer verified for client
+	// authentication, as security.ServerTLSConfig and tlsccm do. An error
+	// answers 403.
 	PeerCertificates func(r *http.Request) ([]*x509.Certificate, error)
 	// MaxRequestBytes limits the size of a request body; 1 MiB when zero.
 	MaxRequestBytes int64
@@ -112,7 +116,14 @@ type Config struct {
 	// NotificationURIAllowed decides whether the server sends the
 	// notifications of a subscription to its notificationURI, which a
 	// device chooses: DefaultNotificationURIAllowed when nil. A refused
-	// subscription is answered 403.
+	// subscription is answered 403. It is delegated: it replaces the
+	// default, so an implementation should refuse what
+	// DefaultNotificationURIAllowed refuses before it allows anything
+	// (the server checks the https scheme and the host itself). It is
+	// asked when a subscription is posted or put, on the request's
+	// goroutine, and before each attempt to deliver a notification, on the
+	// goroutine of the subscription. One that panics refuses, and is
+	// logged; a refusal is counted (Stats.RefusedNotificationURIs).
 	NotificationURIAllowed func(u *url.URL) bool
 	// NotificationWorkers bounds the notifications sent at once: 16 when
 	// zero.
@@ -132,7 +143,10 @@ type Config struct {
 	// active): Clock, with timers of the operating system, when nil.
 	EventClock schedule.Clock
 	// OnResponse, when set, is called with each new Response a client
-	// posts, and its href.
+	// posts, and its href: once the server stored it, before it answers
+	// the request, on the request's goroutine. A Response posted again is
+	// not new. One that panics is stopped there and logged, and the
+	// request is answered as if it had returned.
 	OnResponse func(ctx context.Context, href string, response any)
 	// MaxListItems caps the lists clients post to, such as LogEvents,
 	// Responses and the Readings of mirrors: the oldest items beyond it are
@@ -154,14 +168,35 @@ type Config struct {
 	// its scheduler (not in its store): 24 hours when zero.
 	EventRetention time.Duration
 	// FlowPolicy answers the FlowReservationRequests of devices: GrantAll
-	// when nil.
+	// when nil. See FlowPolicy.
 	FlowPolicy FlowPolicy
+	// Authorizer, when set, decides every request of a client before the
+	// server handles it, and every notification before the server reads
+	// its resource: see Authorizer. Without one the server handles
+	// requests by its own access control alone.
+	Authorizer Authorizer
+	// OnAuthorization, when set, receives each decision of the Authorizer
+	// (see AuthorizationDecision), on the goroutine of the decision, after
+	// it and before the server handles the request. It needs an
+	// Authorizer: New fails without one. It must return at once: the
+	// request waits. One that panics is stopped there and logged, and
+	// changes nothing.
+	OnAuthorization func(AuthorizationDecision)
+	// OnRequestDone, when set, receives each request the server finished
+	// (see RequestReport): on the goroutine net/http serves the request
+	// on, after the answer was handed to the http.ResponseWriter, and also
+	// for a request whose handling did not return normally. It must return
+	// at once: the request's goroutine waits. One that panics is stopped
+	// there and logged, and changes nothing.
+	OnRequestDone func(RequestReport)
 	// Metrics receives the requests of the server (and, when it is one, its
 	// notifications and event transitions), to count and time them; none
 	// when nil.
 	Metrics Metrics
 	// Hooks override or extend the handling of resources, by WADL resource
-	// ID; they run before the built-in function sets.
+	// ID; they run before the built-in function sets. A hook replaces the
+	// handling of its method, with the access control of changes that
+	// handling does: see Hooks.
 	Hooks map[string]Hooks
 	// Logger receives the server's log (see ieee20305.Logger); none when
 	// nil.
@@ -201,6 +236,13 @@ type Server struct {
 	// refused counts the resources refused for it.
 	maxOwned int
 	refused  atomic.Uint64
+	// trimmed counts the items deleted for Config.MaxListItems, and
+	// uriRefused the notificationURIs NotificationURIAllowed refused.
+	trimmed    atomic.Uint64
+	uriRefused atomic.Uint64
+
+	// requests numbers the requests (RequestReport.ID).
+	requests atomic.Uint64
 }
 
 // Stats are counters of a Server, from New on.
@@ -208,11 +250,19 @@ type Stats struct {
 	// RefusedResources counts the resources clients were refused because
 	// their device owned Config.MaxDeviceResources already.
 	RefusedResources uint64
+	// TrimmedResources counts the items of lists clients post to that the
+	// server deleted, oldest first, to keep Config.MaxListItems.
+	TrimmedResources uint64
+	// RefusedNotificationURIs counts the notificationURIs
+	// Config.NotificationURIAllowed refused: of subscriptions posted or
+	// put, and before attempts to deliver a notification.
+	RefusedNotificationURIs uint64
 }
 
 // Stats returns the counters of s.
 func (s *Server) Stats() Stats {
-	return Stats{RefusedResources: s.refused.Load()}
+	return Stats{RefusedResources: s.refused.Load(), TrimmedResources: s.trimmed.Load(),
+		RefusedNotificationURIs: s.uriRefused.Load()}
 }
 
 // deviceInfo is what the server knows of a device by its LFDI.
@@ -236,6 +286,9 @@ func New(cfg Config) (*Server, error) {
 	}
 	if s.profile.Codec == nil || s.profile.NewElement == nil || s.profile.Clone == nil || s.profile.ElementName == nil || s.profile.Derives == nil {
 		return nil, fmt.Errorf("%w: a Profile needs Codec, NewElement, Clone, ElementName and Derives", ieee20305.ErrConfiguration)
+	}
+	if cfg.OnAuthorization != nil && cfg.Authorizer == nil {
+		return nil, fmt.Errorf("%w: Config.OnAuthorization needs an Authorizer, whose decisions it receives", ieee20305.ErrConfiguration)
 	}
 	if s.store == nil {
 		s.store = NewMemStore(s.profile.Clone)
@@ -342,7 +395,10 @@ func (s *Server) bootstrap(ctx context.Context) error {
 
 // Close stops what the server runs in the background, such as the
 // delivery of notifications, and waits for it. The handler answers 503
-// after Close, which returns nil.
+// after Close, which returns nil. A request in progress goes on: one
+// whose Authorizer allows it after Close is refused (ErrDecisionEnded),
+// and its changes of the store fail with ErrClosed; Close does not wait
+// for requests (http.Server.Shutdown does).
 //
 // Close may be called more than once, and from several goroutines at once.
 // Code of the application that the server calls on a goroutine of its own

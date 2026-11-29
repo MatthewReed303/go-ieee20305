@@ -67,8 +67,8 @@ finds a `*net.OpError`, an `x509.UnknownAuthorityError`, a
 |---|---|
 | root | `*ValidationError` (`ErrInvalid`) from `Validate` and the codecs; `ErrProtocol` for documents that do not decode |
 | `client` | `*StatusError`, and the transport sentinels above. `ErrProtocol` wrapping the `*ValidationError` (so `ErrInvalid` too) for a document of the server that fails `Validate`. `ErrNotRegistered`: an EndDevice without a RegistrationLink. `ErrPINMismatch`: a Registration whose PIN is not the device's |
-| `agent` | What the client returns. `ErrNotStarted`: a call that needs what `Start` reads. `ErrClosed` after `Close`: from `Start`, and from a `Run` that `Close` ends. `Run` stops on `ErrPINMismatch`, `ErrCertificate`, `ErrConfiguration` and `ErrClosed`, and retries the rest. A function of `Config` that does not return normally fails its poll with an error that names it (`Config.OnFile did not return normally: ...`), which matches no sentinel |
-| `server` | `ErrNoNode` (matches `ErrNotFound`) from a `Store`. `ErrConfiguration` from `New`. `ErrClosed` for changes after `Close`. `ErrInvalid` from `Admin` for unknown resources. A client whose device owns `Config.MaxDeviceResources` resources gets 403 (`ErrForbidden` in the client) for a request that would create one |
+| `agent` | What the client returns. `ErrNotStarted`: a call that needs what `Start` reads. `ErrClosed` after `Close`: from `Start`, and from a `Run` that `Close` ends. `Run` stops on `ErrPINMismatch`, `ErrCertificate`, `ErrConfiguration` and `ErrClosed`, and retries the rest. A function of `Config` that does not return normally fails its poll with an error that names it (`Config.OnFile did not return normally: ...`), which matches no sentinel. An event handler may return a `*ResponseError` to answer its transition with a Response of its `Status` (an opt-out, a rejection); after another error, no Response that says the device started or completed the event is posted |
+| `server` | `ErrNoNode` (matches `ErrNotFound`) from a `Store`. `ErrConfiguration` from `New`. `ErrClosed` for changes after `Close`. `ErrInvalid` from `Admin` for unknown resources. A client whose device owns `Config.MaxDeviceResources` resources gets 403 (`ErrForbidden` in the client) for a request that would create one. `ErrDecisionEnded` (matches `ErrUnavailable`, answered 503): a `Config.Authorizer` that allowed after `Close` or after its request ended. `New` fails with `ErrConfiguration` for `Config.OnAuthorization` without an `Authorizer` |
 | `security` | `ErrCertificate` from `Verify` and `VerifyPeerCertificate`; `ErrInvalid` from `ParseLFDI` |
 | `schedule` | `ErrInvalid` from `FromEvent` for a value that is not an event |
 | `discovery` | `ErrConfiguration` for a service that cannot be advertised. `ErrProtocol` for a record that names no usable server (`ErrNoDcap`). `ErrClosed` (and `net.ErrClosed`) after Close |
@@ -87,3 +87,18 @@ A hook may return any error. The server answers with:
 - 500 for anything else, logged at Error.
 
 An `*HTTPError` matches the sentinel of its status, as a `StatusError` does.
+
+## The Authorizer
+
+A `server.Config.Authorizer` refuses with any error. The server answers
+with:
+
+- the `Status` of an `*HTTPError` from 400 to 599 (403 for another);
+- otherwise 404 for `ErrNotFound` (to hide that the resource exists), 401
+  for `ErrUnauthorized`, 400 for `ErrBadRequest` and `ErrInvalid`, 409 for
+  `ErrConflict`, 503 for `ErrUnavailable`, 500 for `ErrServer`;
+- 403 for anything else.
+
+Its text is not sent to the client; `Config.OnAuthorization` and
+`Config.OnRequestDone` receive it. One that panics is answered 500, and
+one that allows too late `ErrDecisionEnded` (503).

@@ -38,3 +38,17 @@ func (NopMetrics) OnRequest(string, string)                          {}
 func (NopMetrics) OnResponse(string, string, int, time.Duration)     {}
 func (NopMetrics) OnError(string, string, time.Duration, error)      {}
 func (NopMetrics) OnRetry(string, string, int, error, time.Duration) {}
+
+// MetricsExtensions are the optional interfaces of Metrics the client
+// found on Config.Metrics, by type assertion.
+type MetricsExtensions struct {
+	Attempt bool // AttemptMetrics
+}
+
+// MetricsExtensions returns which optional interfaces of Metrics the
+// Config.Metrics of c implements, and so which of their methods the client
+// calls. A wrapper of a Metrics must implement (and forward) them itself:
+// a struct that embeds the Metrics interface implements none.
+func (c *Client) MetricsExtensions() MetricsExtensions {
+	return c.extensions
+}

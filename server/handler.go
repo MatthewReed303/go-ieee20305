@@ -78,25 +78,43 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	start := time.Now()
 	s.onRequest(r.Method)
-	rec := &statusWriter{ResponseWriter: w, status: http.StatusOK}
+	rec := &statusWriter{ResponseWriter: w, status: http.StatusOK, id: s.requests.Add(1)}
 	p := Principal{Edition: s.cfg.DefaultEdition}
+	identified, returned := false, false
 	defer func() {
 		d := time.Since(start)
+		if !returned && !rec.wrote {
+			// The handling did not return normally before an answer was
+			// written: net/http sends none.
+			rec.status = 0
+			rec.classified = false
+			rec.classify(OutcomeNotAnswered, nil)
+		}
 		s.onResponse(r.Method, rec.resource, rec.status, d)
+		if s.cfg.OnRequestDone != nil {
+			s.report(rec, r, p, identified, d)
+		}
 		s.log.Debugf("%s %s from %s: %d in %v", r.Method, r.URL.Path, p.LFDI, rec.status, d)
 	}()
 	if s.isClosed() {
+		rec.classify(OutcomeClosed, errClosed)
 		http.Error(rec, "server closed", http.StatusServiceUnavailable)
+		returned = true
 		return
 	}
 	var err error
 	if p, err = s.principal(r); err != nil {
-		s.fail(rec, Principal{Edition: s.cfg.DefaultEdition}, err)
+		p = Principal{Edition: s.cfg.DefaultEdition}
+		rec.classify(OutcomeNoCertificate, err)
+		s.fail(rec, p, err)
+		returned = true
 		return
 	}
+	identified = true
 	if err := s.serve(ctx, rec, r, p); err != nil {
 		s.fail(rec, p, err)
 	}
+	returned = true
 }
 
 // onRequest and onResponse call the Metrics of the application: a method
@@ -112,16 +130,22 @@ func (s *Server) onResponse(method, resource string, status int, d time.Duration
 	s.metrics.OnResponse(method, resource, status, d)
 }
 
-// statusWriter records the status of a response, and the WADL resource of
-// its target.
+// statusWriter records the status of a response, the WADL resource of its
+// target, and how the request ended (for RequestReport).
 type statusWriter struct {
 	http.ResponseWriter
 	status   int
+	wrote    bool
 	resource string
+	id       uint64
+
+	classified bool
+	outcome    RequestOutcome
+	err        error
 }
 
 func (w *statusWriter) WriteHeader(status int) {
-	w.status = status
+	w.status, w.wrote = status, true
 	w.ResponseWriter.WriteHeader(status)
 }
 
@@ -161,19 +185,27 @@ func (s *Server) serve(ctx context.Context, w http.ResponseWriter, r *http.Reque
 	}
 	req := &Request{Request: r, Principal: p, Node: node, Spec: spec, Method: ms, Query: q}
 	hooks := s.hooks[node.Resource]
+	// What the request itself must be, the server checks before it asks
+	// the Authorizer.
 	switch method {
 	case http.MethodGet:
 		if accept := r.Header.Get("Accept"); accept != "" && !acceptsXML(accept) {
 			return httpError(http.StatusNotAcceptable, "Accept %q: the server sends %s", accept, MediaType)
 		}
-		return s.get(ctx, w, req, hooks, r.Method == http.MethodHead)
 	case http.MethodPut, http.MethodPost:
 		if err := s.decodeBody(w, req); err != nil {
 			return err
 		}
-		if method == http.MethodPut {
-			return s.put(ctx, w, req, hooks)
-		}
+	}
+	if err := s.authorizeRequest(ctx, w, req); err != nil {
+		return err
+	}
+	switch method {
+	case http.MethodGet:
+		return s.get(ctx, w, req, hooks, r.Method == http.MethodHead)
+	case http.MethodPut:
+		return s.put(ctx, w, req, hooks)
+	case http.MethodPost:
 		return s.post(ctx, w, req, hooks)
 	case http.MethodDelete:
 		if hooks.Delete != nil {
@@ -395,6 +427,9 @@ func (s *Server) respond(w http.ResponseWriter, p Principal, status int, doc any
 // fail answers with the status of err: an Error document for a 400.
 func (s *Server) fail(w http.ResponseWriter, p Principal, err error) {
 	he := asHTTPError(err)
+	if sw, ok := w.(*statusWriter); ok {
+		sw.classify(outcomeOf(he, err), err)
+	}
 	if he.Status >= 500 {
 		s.log.Errorf("request failed: %v", err)
 	} else {
