@@ -5,6 +5,19 @@ tag, GitHub release). The section of the version below, up to the `---` that
 ends it, is the release's notes. Before v1.0.0 a minor release may change the
 API.
 
+## v0.9.1
+
+**Date:** 2026-11-29
+**Previous release:** v0.9.0
+
+Tests only: the library is unchanged from v0.9.0.
+
+### Tests
+
+- `agent/handle_test.go` covers, within the `agent` package, the paths of v0.9.0 that only the `e2e` suite exercised: the status of a `ResponseError` is posted, wrapped or not; no Started or Completed Response follows a handler that failed, while the receipt is still answered; a handler that calls `runtime.Goexit` is answered as one that failed and the function set's loop goes on with the next transition; a Response the server refuses is logged (#18).
+
+---
+
 ## v0.9.0
 
 **Date:** 2026-11-29
