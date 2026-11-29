@@ -38,6 +38,14 @@ func (r Role) String() string {
 }
 
 // Principal is the client of a request: the device of its certificate.
+//
+// The LFDI and SFDI are derived from the client certificate, which is as
+// verified as the TLS configuration that accepted it: the server does not
+// verify the chain itself. security.ServerTLSConfig (and tlsccm) verify it
+// against the CAs of the devices, so that the LFDI is established
+// cryptographically. EndDevice, Edition and Role are the server's own
+// records of that LFDI (Admin.ProvisionDevice, registration), nothing the
+// client claims; a device the server does not know has the zero values.
 type Principal struct {
 	// LFDI and SFDI identify the device by its certificate.
 	LFDI security.LFDI
@@ -47,7 +55,8 @@ type Principal struct {
 	EndDevice string
 	// Edition is the edition of IEEE 2030.5 the server speaks to it.
 	Edition ieee20305.Edition
-	// Role is what it may do.
+	// Role is what it may do: RoleDevice for a device the server does not
+	// know.
 	Role Role
 }
 

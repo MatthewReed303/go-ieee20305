@@ -369,4 +369,7 @@ func TestSharedListTrimmedPerDevice(t *testing.T) {
 	if a, b := h.owned(t, "/rsps/1/rsp", "a"), h.owned(t, "/rsps/1/rsp", "b"); a != 2 || b != 1 {
 		t.Errorf("Responses of a %d, of b %d", a, b)
 	}
+	if st := h.srv.Stats(); st.TrimmedResources != 3 {
+		t.Errorf("Stats counts %d trimmed resources, want 3", st.TrimmedResources)
+	}
 }

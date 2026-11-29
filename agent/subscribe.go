@@ -24,7 +24,7 @@ import (
 func (a *Agent) NotificationHandler() http.Handler {
 	a.notifyOnce.Do(func() {
 		h, err := client.NewNotificationHandler(a.notified, client.NotificationConfig{
-			Codec: a.c.Codec(), Authorize: a.cfg.NotificationAuthorize,
+			Codec: a.c.Codec(), Authorize: a.cfg.NotificationAuthorize, OnNotification: a.cfg.OnNotification,
 		})
 		if err != nil {
 			panic(err) // the handle function is never nil

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 
 // Observability shows the plug points of a server and a client: a log/slog
-// logger, metrics hooks that count requests by resource and status, and a
-// retry policy on the client. The server answers every third request with
-// 503, which the client retries.
+// logger, metrics hooks that count requests by resource and status, a
+// report of each request the server finished, keyed by its ID and the
+// client's LFDI, and a retry policy on the client. The server answers
+// every third request with 503, which the client retries.
 //
 //	go run ./examples/observability
 package main
@@ -59,7 +60,15 @@ func (c *counter) print(title string) {
 }
 
 // serverMetrics implements server.Metrics; NopMetrics supplies the
-// optional hooks it leaves out.
+// optional hooks it leaves out. The assertions fail the build if it stops
+// implementing an optional interface: the server finds them by type
+// assertion, and a wrapper that only embeds server.Metrics hides them.
+var (
+	_ server.NotificationMetrics = serverMetrics{}
+	_ server.EventMetrics        = serverMetrics{}
+	_ client.AttemptMetrics      = clientMetrics{}
+)
+
 type serverMetrics struct {
 	server.NopMetrics
 	c *counter
@@ -110,10 +119,18 @@ func run() error {
 
 	// Warnings and errors of both ends to stderr, with their component.
 	logger := ieee20305.NewSlogLogger(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
-	served, sent := &counter{}, &counter{}
-	srv, err := server.New(server.Config{Logger: logger, Metrics: serverMetrics{c: served}})
+	served, sent, done := &counter{}, &counter{}, &counter{}
+	srv, err := server.New(server.Config{Logger: logger, Metrics: serverMetrics{c: served},
+		// A fact per request: its outcome by WADL resource here; a log
+		// would keep r.ID, r.LFDI and r.Err as well.
+		OnRequestDone: func(r server.RequestReport) {
+			done.inc(fmt.Sprintf("%s %s %v", r.Method, r.Resource, r.Outcome))
+		}})
 	if err != nil {
 		return err
+	}
+	if ext := srv.MetricsExtensions(); !ext.Notification || !ext.Event {
+		return fmt.Errorf("the server does not call the optional metrics: %+v", ext)
 	}
 	defer func() { _ = srv.Close() }()
 	if _, err := srv.Admin().ProvisionDevice(ctx, server.DeviceSpec{LFDI: security.CertificateLFDI(deviceCert), Register: true}); err != nil {
@@ -148,6 +165,9 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	if !c.MetricsExtensions().Attempt {
+		return fmt.Errorf("the client does not call OnRetry")
+	}
 	for range 5 {
 		dcap, err := c.DeviceCapability(ctx)
 		if err != nil {
@@ -159,5 +179,6 @@ func run() error {
 	}
 	sent.print("client: responses and retries")
 	served.print("server: responses by WADL resource")
+	done.print("server: requests by outcome")
 	return nil
 }

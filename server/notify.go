@@ -310,9 +310,23 @@ func (n *notifier) schedule(sub *subscription) {
 	go n.work(sub)
 }
 
-// work sends the notifications of sub until it has none to send.
+// work sends the notifications of sub until it has none to send. When
+// code of the application it calls (a hook, the Store,
+// NotificationURIAllowed, the Authorizer) ends the goroutine
+// (runtime.Goexit), the subscription is left to be notified again at its
+// next change.
 func (n *notifier) work(sub *subscription) {
 	defer n.wg.Done()
+	returned := false
+	defer func() {
+		if returned {
+			return
+		}
+		n.mu.Lock()
+		sub.running = false
+		n.mu.Unlock()
+		n.s.log.Errorf("the notification of subscription %s did not return normally (runtime.Goexit in code of the application): it is sent at the next change", sub.href)
+	}()
 	if id := goid.ID(); id != 0 {
 		n.mu.Lock()
 		n.workers[id] = struct{}{}
@@ -329,6 +343,7 @@ func (n *notifier) work(sub *subscription) {
 		if (!sub.dirty && status == NotificationDefault) || n.ctx.Err() != nil || n.subs[sub.href] != sub {
 			sub.running = false
 			n.mu.Unlock()
+			returned = true
 			return
 		}
 		sub.dirty = false
@@ -340,6 +355,7 @@ func (n *notifier) work(sub *subscription) {
 			n.mu.Lock()
 			sub.running = false
 			n.mu.Unlock()
+			returned = true
 			return
 		}
 		if nm, ok := n.s.metrics.(NotificationMetrics); ok && !errors.Is(err, context.Canceled) {
@@ -361,6 +377,7 @@ func (n *notifier) work(sub *subscription) {
 				n.s.log.Warnf("cancelling subscription %s: its notifications fail: %v", sub.href, err)
 			}
 			n.cancel(sub)
+			returned = true
 			return
 		}
 	}
@@ -484,9 +501,12 @@ func (n *notifier) read(ctx context.Context, p Principal, t *subscription) (any,
 	if !n.s.canRead(p, node) {
 		return nil, httpError(http.StatusForbidden, "%s", t.resource)
 	}
+	q := Query{Limit: t.limit, HasLimit: true}
+	if err := n.s.authorizeNotification(ctx, p, t, node, q); err != nil {
+		return nil, err
+	}
 	r, _ := http.NewRequestWithContext(ctx, http.MethodGet, t.resource, nil)
-	req := &Request{Request: r, Principal: p, Node: node, Spec: n.s.resources[node.Resource],
-		Query: Query{Limit: t.limit, HasLimit: true}}
+	req := &Request{Request: r, Principal: p, Node: node, Spec: n.s.resources[node.Resource], Query: q}
 	if h := n.s.hooks[node.Resource].Get; h != nil {
 		return h(ctx, req)
 	}
@@ -576,7 +596,7 @@ func (s *Server) checkSubscription(ctx context.Context, r *Request) error {
 	}
 	if _, err := s.notificationURL(sub.NotificationURI); err != nil {
 		if errors.Is(err, ieee20305.ErrForbidden) {
-			return httpError(http.StatusForbidden, "notificationURI %q is not allowed", sub.NotificationURI)
+			return &HTTPError{Status: http.StatusForbidden, Err: err}
 		}
 		return bad(ReasonInvalidRequest, "notificationURI %q is no https URL", sub.NotificationURI)
 	}
@@ -592,7 +612,8 @@ func (s *Server) checkSubscription(ctx context.Context, r *Request) error {
 
 // notificationURL parses a notificationURI and checks it: an https URL
 // with a host (ieee20305.ErrBadRequest otherwise) that
-// NotificationURIAllowed allows (ieee20305.ErrForbidden otherwise).
+// NotificationURIAllowed allows (ieee20305.ErrForbidden otherwise; one
+// that panics refuses).
 func (s *Server) notificationURL(uri string) (*url.URL, error) {
 	u, err := url.Parse(uri)
 	if err != nil || u.Scheme != "https" || u.Host == "" {
@@ -602,8 +623,13 @@ func (s *Server) notificationURL(uri string) (*url.URL, error) {
 	if allowed == nil {
 		allowed = DefaultNotificationURIAllowed
 	}
-	if !allowed(u) {
-		return nil, fmt.Errorf("%w: notificationURI %q is not allowed", ieee20305.ErrForbidden, uri)
+	ok := false
+	if failed := callback.Do(s.log, "Config.NotificationURIAllowed", func() { ok = allowed(u) }); failed != nil {
+		ok = false
+	}
+	if !ok {
+		s.uriRefused.Add(1)
+		return nil, fmt.Errorf("%w: %w: notificationURI %q is not allowed", ieee20305.ErrForbidden, errNotificationURI, uri)
 	}
 	return u, nil
 }

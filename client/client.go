@@ -94,6 +94,8 @@ type Client struct {
 	log      ieee20305.Logger
 	retry    ieee20305.RetryPolicy
 	metrics  Metrics
+	// extensions are the optional interfaces of Config.Metrics.
+	extensions MetricsExtensions
 	// retryPOST is Config.RetryPOST.
 	retryPOST bool
 }
@@ -123,6 +125,7 @@ func New(cfg Config) (*Client, error) {
 	if c.metrics == nil {
 		c.metrics = NopMetrics{}
 	}
+	_, c.extensions.Attempt = cfg.Metrics.(AttemptMetrics)
 	if c.retry == nil {
 		c.retry = ieee20305.NoRetry()
 	}

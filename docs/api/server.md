@@ -69,6 +69,12 @@ UsagePointListHref is where the server keeps the UsagePoints of the mirrors devi
 ## Variables
 
 ```go
+var ErrDecisionEnded = fmt.Errorf("%w: server: the decision returned after the request or the server ended", ieee20305.ErrUnavailable)
+```
+
+ErrDecisionEnded is the refusal of a request whose Authorizer allowed it after the server was closed or after the request's context ended. It matches ieee20305.ErrUnavailable: the server answers 503.
+
+```go
 var ErrNoNode = fmt.Errorf("%w: server: no such resource", ieee20305.ErrNotFound)
 ```
 
@@ -240,6 +246,86 @@ func (a *Admin) Root(ctx context.Context, resource, href string, v any) error
 
 Root creates a top-level resource of every client, such as the EndDeviceList at /edev, and links it from DeviceCapability. v is its document: for a list, the list document whose attributes (pollRate) the server keeps.
 
+### type AuthorizationDecision
+
+```go
+type AuthorizationDecision struct {
+	// ID is the ID of the request (that of its RequestReport), or 0 for a
+	// notification, which Subscription names.
+	ID           uint64
+	Subscription string
+	// LFDI and Role are those of the client (Principal), RemoteAddr its
+	// network address.
+	LFDI       security.LFDI
+	Role       Role
+	RemoteAddr string
+	// Method, Href and Resource are those of the request.
+	Method   string
+	Href     string
+	Resource string
+	// Outcome is the decision, and Status the HTTP status the server
+	// answers a refusal with (0 when allowed, and for a notification).
+	Outcome DecisionOutcome
+	Status  int
+	// Err is the error of a refusal: the Authorizer's, ErrDecisionEnded,
+	// or the failure of one that did not return normally. Its text is for
+	// the log of the application, never sent to the client.
+	Err error
+}
+```
+
+AuthorizationDecision is a decision of the Authorizer, as Config.OnAuthorization receives it: decided, before the server handles the request. An allowed request may still be refused by the server's own access control, or fail.
+
+### type AuthorizationRequest
+
+```go
+type AuthorizationRequest struct {
+	// ID identifies the request among those the server took since New,
+	// from 1: the ID of its RequestReport. 0 for a notification.
+	ID uint64
+	// Principal is the client, from its certificate (see Principal).
+	Principal Principal
+	// RemoteAddr is the network address of the client, as net/http has
+	// it: an address, not an identity. "" for a notification.
+	RemoteAddr string
+	// Method is the HTTP method of the request: GET, HEAD, PUT, POST or
+	// DELETE. GET for a notification.
+	Method string
+	// Href is the path of the resource; Resource its WADL resource ID,
+	// such as "EndDevice"; Owner the LFDI (hexadecimal) of the device that
+	// owns it, or "" for a resource of every client.
+	Href     string
+	Resource string
+	Owner    string
+	// Query holds the paging and selection parameters.
+	Query Query
+	// Doc is a copy of the decoded, validated document of a PUT or POST,
+	// and nil for the other methods.
+	Doc any
+	// Subscription is the href of the subscription whose notification
+	// reads the resource, or "" for a request of a client.
+	Subscription string
+}
+```
+
+AuthorizationRequest is what an Authorizer decides: a description of the request. Changing it changes nothing the server does.
+
+### type Authorizer
+
+```go
+type Authorizer func(ctx context.Context, req *AuthorizationRequest) error
+```
+
+Authorizer decides whether the server handles a request of a client: set it as Config.Authorizer. It returns nil to allow the request, and an error to refuse it. The error selects the answer: an \*HTTPError its Status (403 for a Status outside 400 to 599), ieee20305.ErrNotFound 404 (to hide that the resource exists), ErrUnauthorized 401, ErrBadRequest and ErrInvalid 400, ErrConflict 409, ErrUnavailable 503, ErrServer 500, and any other error 403. Its text is not sent to the client.
+
+It is supplemental: the server asks it after the checks of the request itself, which it answers without asking (a client certificate, a resource that exists and that the client may read, a method the server supports, the query, and a PUT or POST document that decodes and validates), and before it handles the request. A request it allows is still subject to the server's own access control of changes (a device changes only its own resources) and to Config.Hooks, so it can only refuse what the server would do; it cannot widen it.
+
+It is asked once for each request, on the goroutine net/http serves the request on, with the request's context: no deadline but what the http.Server sets, and cancelled when the client goes away or ServeHTTP returns. While it runs, the request holds that goroutine and its connection, nothing else of the server. It is also asked before each notification of a subscription, as the GET of the subscribed resource by the subscription's owner (AuthorizationRequest.Subscription), on the goroutine that delivers the notifications of that subscription, with a context that ends when the subscription is deleted or the server closed: a refusal cancels the subscription, as the server does when its owner may no longer read the resource.
+
+A decision is for one request (or one notification); the server keeps no grant. To end what a device may do, refuse its requests here (and Admin.RemoveDevice it); to end a subscription, Admin.Delete it.
+
+A decision that panics or calls runtime.Goexit refuses: a panic is answered 500, a Goexit ends the goroutine, and net/http closes the connection without an answer. A decision that returns nil after the server was closed, or after the context it was given ended, refuses with ErrDecisionEnded (503): the server cannot take the decision back earlier, since it cannot stop the function. One that calls Close itself and allows has refused the same way.
+
 ### type Config
 
 ```go
@@ -256,7 +342,11 @@ type Config struct {
 	// PeerCertificates returns the certificate chain of the client of a
 	// request: by default r.TLS.PeerCertificates. A TLS stack whose
 	// connections are not *crypto/tls.Conn (such as the CCM_8 module)
-	// supplies its own.
+	// supplies its own. It is delegated: the server takes the first
+	// certificate of the chain as the client's identity (its LFDI), so it
+	// must return only a chain the TLS layer verified for client
+	// authentication, as security.ServerTLSConfig and tlsccm do. An error
+	// answers 403.
 	PeerCertificates func(r *http.Request) ([]*x509.Certificate, error)
 	// MaxRequestBytes limits the size of a request body; 1 MiB when zero.
 	MaxRequestBytes int64
@@ -296,7 +386,14 @@ type Config struct {
 	// NotificationURIAllowed decides whether the server sends the
 	// notifications of a subscription to its notificationURI, which a
 	// device chooses: DefaultNotificationURIAllowed when nil. A refused
-	// subscription is answered 403.
+	// subscription is answered 403. It is delegated: it replaces the
+	// default, so an implementation should refuse what
+	// DefaultNotificationURIAllowed refuses before it allows anything
+	// (the server checks the https scheme and the host itself). It is
+	// asked when a subscription is posted or put, on the request's
+	// goroutine, and before each attempt to deliver a notification, on the
+	// goroutine of the subscription. One that panics refuses, and is
+	// logged; a refusal is counted (Stats.RefusedNotificationURIs).
 	NotificationURIAllowed func(u *url.URL) bool
 	// NotificationWorkers bounds the notifications sent at once: 16 when
 	// zero.
@@ -316,7 +413,10 @@ type Config struct {
 	// active): Clock, with timers of the operating system, when nil.
 	EventClock schedule.Clock
 	// OnResponse, when set, is called with each new Response a client
-	// posts, and its href.
+	// posts, and its href: once the server stored it, before it answers
+	// the request, on the request's goroutine. A Response posted again is
+	// not new. One that panics is stopped there and logged, and the
+	// request is answered as if it had returned.
 	OnResponse func(ctx context.Context, href string, response any)
 	// MaxListItems caps the lists clients post to, such as LogEvents,
 	// Responses and the Readings of mirrors: the oldest items beyond it are
@@ -338,14 +438,35 @@ type Config struct {
 	// its scheduler (not in its store): 24 hours when zero.
 	EventRetention time.Duration
 	// FlowPolicy answers the FlowReservationRequests of devices: GrantAll
-	// when nil.
+	// when nil. See FlowPolicy.
 	FlowPolicy FlowPolicy
+	// Authorizer, when set, decides every request of a client before the
+	// server handles it, and every notification before the server reads
+	// its resource: see Authorizer. Without one the server handles
+	// requests by its own access control alone.
+	Authorizer Authorizer
+	// OnAuthorization, when set, receives each decision of the Authorizer
+	// (see AuthorizationDecision), on the goroutine of the decision, after
+	// it and before the server handles the request. It needs an
+	// Authorizer: New fails without one. It must return at once: the
+	// request waits. One that panics is stopped there and logged, and
+	// changes nothing.
+	OnAuthorization func(AuthorizationDecision)
+	// OnRequestDone, when set, receives each request the server finished
+	// (see RequestReport): on the goroutine net/http serves the request
+	// on, after the answer was handed to the http.ResponseWriter, and also
+	// for a request whose handling did not return normally. It must return
+	// at once: the request's goroutine waits. One that panics is stopped
+	// there and logged, and changes nothing.
+	OnRequestDone func(RequestReport)
 	// Metrics receives the requests of the server (and, when it is one, its
 	// notifications and event transitions), to count and time them; none
 	// when nil.
 	Metrics Metrics
 	// Hooks override or extend the handling of resources, by WADL resource
-	// ID; they run before the built-in function sets.
+	// ID; they run before the built-in function sets. A hook replaces the
+	// handling of its method, with the access control of changes that
+	// handling does: see Hooks.
 	Hooks map[string]Hooks
 	// Logger receives the server's log (see ieee20305.Logger); none when
 	// nil.
@@ -354,6 +475,34 @@ type Config struct {
 ```
 
 Config configures a Server. The zero value serves an empty resource tree with an in-memory store.
+
+### type DecisionOutcome
+
+```go
+type DecisionOutcome int
+```
+
+DecisionOutcome is how an Authorizer decided.
+
+```go
+const (
+	// DecisionAllowed: the Authorizer returned nil in time.
+	DecisionAllowed DecisionOutcome = iota
+	// DecisionRefused: it returned an error.
+	DecisionRefused
+	// DecisionFailed: it panicked or called runtime.Goexit.
+	DecisionFailed
+	// DecisionEnded: it returned nil after the server was closed or the
+	// context of the decision ended; refused with ErrDecisionEnded.
+	DecisionEnded
+)
+```
+
+#### func (DecisionOutcome) String
+
+```go
+func (o DecisionOutcome) String() string
+```
 
 ### type DeviceSpec
 
@@ -399,6 +548,8 @@ type FlowPolicy func(ctx context.Context, lfdi string, req *ieee20305.FlowReserv
 ```
 
 FlowPolicy decides on the FlowReservationRequest of the device lfdi: the FlowReservationResponse the server grants, or nil for none (the device gets no response). The server sets the href, mRID, subject, creationTime and EventStatus of the response.
+
+It is delegated: what a device is granted is the application's to decide, and GrantAll grants everything. It is called on the request's goroutine with the request's context, after the server stored the request (and after Config.Authorizer allowed the POST). An error answers as a hook's does (500 unless it is an \*HTTPError or a sentinel), and the request stays stored without a response.
 
 ### type HTTPError
 
@@ -454,6 +605,8 @@ type Hooks struct {
 
 Hooks are the handling of a resource beyond what the server does for any resource. A nil hook leaves the default. A hook that returns an \*HTTPError answers with its status.
 
+A hook is a handler, not a decision point: it replaces the handling of its method, the built-in one included (the Registration of a device, say, which only an operator may change), with the access control of changes that handling does. A Create, Update or Delete hook decides itself who may change what (Request.Principal). What the server checks before any handling still applies: the client certificate, that the client may read the resource, the method, the query, the document, and Config.Authorizer. To restrict requests without replacing their handling, use Config.Authorizer.
+
 ### type Metrics
 
 ```go
@@ -466,6 +619,17 @@ type Metrics interface {
 Metrics receives the requests of a server, to count and time them: set it as Config.Metrics. OnRequest is called when a request comes in, and OnResponse when it is answered, with the WADL resource ID of its target (such as "EndDeviceList"; "" for a path the server does not have), which makes a label of few values.
 
 The methods are called synchronously from the goroutines that serve the requests: they must be safe for concurrent use, quick, and must not block. They may call the methods of the Server, Close included. A method that does not return normally is stopped there: the server logs that at Error level with the stack, and answers the request as if the method had returned. Embed NopMetrics to implement only some. A Metrics may also be a NotificationMetrics and an EventMetrics.
+
+### type MetricsExtensions
+
+```go
+type MetricsExtensions struct {
+	Notification bool // NotificationMetrics
+	Event        bool // EventMetrics
+}
+```
+
+MetricsExtensions are the optional interfaces of Metrics the server found on Config.Metrics, by type assertion, at New.
 
 ### type Node
 
@@ -569,12 +733,15 @@ type Principal struct {
 	EndDevice string
 	// Edition is the edition of IEEE 2030.5 the server speaks to it.
 	Edition ieee20305.Edition
-	// Role is what it may do.
+	// Role is what it may do: RoleDevice for a device the server does not
+	// know.
 	Role Role
 }
 ```
 
 Principal is the client of a request: the device of its certificate.
+
+The LFDI and SFDI are derived from the client certificate, which is as verified as the TLS configuration that accepted it: the server does not verify the chain itself. security.ServerTLSConfig (and tlsccm) verify it against the CAs of the devices, so that the LFDI is established cryptographically. EndDevice, Edition and Role are the server's own records of that LFDI (Admin.ProvisionDevice, registration), nothing the client claims; a device the server does not know has the zero values.
 
 ### type Profile
 
@@ -653,6 +820,106 @@ type Request struct {
 
 Request is a request to a resource, as a hook sees it.
 
+### type RequestOutcome
+
+```go
+type RequestOutcome int
+```
+
+RequestOutcome is how the server ended a request, from a closed set: a label of few values.
+
+```go
+const (
+	// OutcomeAnswered: the server answered as the request asked (a status
+	// below 400).
+	OutcomeAnswered RequestOutcome = iota
+	// OutcomeNoCertificate: the request carried no client certificate, or
+	// Config.PeerCertificates failed (403).
+	OutcomeNoCertificate
+	// OutcomeNotFound: no such resource, or one the client may not read
+	// (404).
+	OutcomeNotFound
+	// OutcomeMethodNotAllowed: a method the resource does not support
+	// (405).
+	OutcomeMethodNotAllowed
+	// OutcomeInvalid: a query, media type or document the server refuses
+	// (400, 406, 415).
+	OutcomeInvalid
+	// OutcomeTooLarge: a body over Config.MaxRequestBytes (413).
+	OutcomeTooLarge
+	// OutcomeForbidden: refused by the server's access control, or a hook
+	// (403).
+	OutcomeForbidden
+	// OutcomeResourceLimit: the device owns Config.MaxDeviceResources
+	// resources already (403).
+	OutcomeResourceLimit
+	// OutcomeNotificationURI: a subscription whose notificationURI
+	// Config.NotificationURIAllowed refuses (403).
+	OutcomeNotificationURI
+	// OutcomeRefused: refused by Config.Authorizer, with the status its
+	// error selects (500 when it panicked).
+	OutcomeRefused
+	// OutcomeDecisionEnded: Config.Authorizer allowed after the server was
+	// closed or the request ended (503, ErrDecisionEnded).
+	OutcomeDecisionEnded
+	// OutcomeClosed: the server is closed (503).
+	OutcomeClosed
+	// OutcomeClientError: another status from 400 to 499, such as a 409 of
+	// a hook.
+	OutcomeClientError
+	// OutcomeFailed: the server failed (5xx).
+	OutcomeFailed
+	// OutcomeNotAnswered: the handling of the request did not return
+	// normally (a hook, the Store or the Authorizer panicked or called
+	// runtime.Goexit) before the server wrote an answer; net/http then
+	// closes the connection or resets the stream. Status is 0.
+	OutcomeNotAnswered
+)
+```
+
+#### func (RequestOutcome) String
+
+```go
+func (o RequestOutcome) String() string
+```
+
+### type RequestReport
+
+```go
+type RequestReport struct {
+	// ID identifies the request among those the server took since New,
+	// from 1: that of its AuthorizationDecision. It is no metric label.
+	ID uint64
+	// RemoteAddr is the network address of the client, as net/http has
+	// it: an address, not an identity.
+	RemoteAddr string
+	// LFDI and Role are those of the client's certificate (Principal), when
+	// Identified: false when the request had no client certificate the
+	// server took. The LFDI is as verified as the TLS configuration that
+	// accepted the certificate (security.ServerTLSConfig verifies it).
+	LFDI       security.LFDI
+	Identified bool
+	Role       Role
+	// Method and Path are those of the request; Resource is the WADL
+	// resource ID of its target ("" for a path the server does not have).
+	Method   string
+	Path     string
+	Resource string
+	// Status is the HTTP status of the answer, or 0 for none.
+	Status int
+	// Outcome classifies the answer.
+	Outcome RequestOutcome
+	// Err is the error behind a status of 400 or more: for the log of the
+	// application, never sent to the client.
+	Err error
+	// Duration is the time from the arrival of the request at ServeHTTP to
+	// the answer.
+	Duration time.Duration
+}
+```
+
+RequestReport is a request the server finished, as Config.OnRequestDone receives it: the server handed its answer to the http.ResponseWriter (Status), or wrote none (OutcomeNotAnswered). That the client received the answer is not known, and a status below 400 says that the server changed its resources, not that a device acted on them.
+
 ### type Role
 
 ```go
@@ -699,6 +966,11 @@ type Server struct {
 	// maxOwned is the cap of Config.MaxDeviceResources (0: none), and
 	// refused counts the resources refused for it.
 
+	// trimmed counts the items deleted for Config.MaxListItems, and
+	// uriRefused the notificationURIs NotificationURIAllowed refused.
+
+	// requests numbers the requests (RequestReport.ID).
+
 }
 ```
 
@@ -726,9 +998,17 @@ Admin returns the administration of the server.
 func (s *Server) Close() error
 ```
 
-Close stops what the server runs in the background, such as the delivery of notifications, and waits for it. The handler answers 503 after Close, which returns nil.
+Close stops what the server runs in the background, such as the delivery of notifications, and waits for it. The handler answers 503 after Close, which returns nil. A request in progress goes on: one whose Authorizer allows it after Close is refused (ErrDecisionEnded), and its changes of the store fail with ErrClosed; Close does not wait for requests (http.Server.Shutdown does).
 
 Close may be called more than once, and from several goroutines at once. Code of the application that the server calls on a goroutine of its own (a Metrics method for a notification or for the transition of an event, a hook that reads a resource for a notification) may call it too: that Close does not wait for the server's goroutines, which end as their work returns, while a Close on another goroutine waits for them.
+
+#### func (Server) MetricsExtensions
+
+```go
+func (s *Server) MetricsExtensions() MetricsExtensions
+```
+
+MetricsExtensions returns which optional interfaces of Metrics the Config.Metrics of s implements, and so which of their methods the server calls. A wrapper of a Metrics must implement (and forward) them itself: a struct that embeds the Metrics interface implements none.
 
 #### func (Server) ServeHTTP
 
@@ -761,6 +1041,13 @@ type Stats struct {
 	// RefusedResources counts the resources clients were refused because
 	// their device owned Config.MaxDeviceResources already.
 	RefusedResources uint64
+	// TrimmedResources counts the items of lists clients post to that the
+	// server deleted, oldest first, to keep Config.MaxListItems.
+	TrimmedResources uint64
+	// RefusedNotificationURIs counts the notificationURIs
+	// Config.NotificationURIAllowed refused: of subscriptions posted or
+	// put, and before attempts to deliver a notification.
+	RefusedNotificationURIs uint64
 }
 ```
 

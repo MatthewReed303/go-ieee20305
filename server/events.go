@@ -76,21 +76,44 @@ func (e *events) close(wait bool) {
 // runsOn reports whether run is the goroutine id.
 func (e *events) runsOn(id uint64) bool { return id != 0 && e.gid.Load() == id }
 
-// run writes the status of the events as they change.
+// run writes the status of the events as they change. When code of the
+// application it calls (EventMetrics, the Store) ends the goroutine
+// (runtime.Goexit), the status of that transition is written as it ends,
+// and run goes on on a new goroutine.
 func (e *events) run(ch <-chan schedule.Transition) {
-	defer close(e.done)
+	ended := false
+	defer func() {
+		if ended {
+			close(e.done)
+			return
+		}
+		e.s.log.Errorf("the writer of event statuses did not return normally (runtime.Goexit in code of the application): it goes on")
+		go e.run(ch)
+	}()
 	e.gid.Store(goid.ID())
 	for t := range ch {
-		if t.Received() || t.To == schedule.Completed {
-			continue
-		}
-		if em, ok := e.s.metrics.(EventMetrics); ok {
-			name, _ := e.s.profile.ElementName(t.Event.Value)
-			e.transition(em, name.Local, t)
-		}
-		if err := e.setStatus(context.Background(), t.Event.MRID, t.To, t.At); err != nil && !errors.Is(err, ErrNoNode) && !errors.Is(err, ieee20305.ErrClosed) {
-			e.s.log.Errorf("updating the status of event %s: %v", t.Event.MRID, err)
-		}
+		e.apply(t)
+	}
+	ended = true
+}
+
+// apply reports the transition t to EventMetrics and writes the status it
+// sets, also when EventMetrics ends the goroutine.
+func (e *events) apply(t schedule.Transition) {
+	if t.Received() || t.To == schedule.Completed {
+		return
+	}
+	defer e.write(t)
+	if em, ok := e.s.metrics.(EventMetrics); ok {
+		name, _ := e.s.profile.ElementName(t.Event.Value)
+		e.transition(em, name.Local, t)
+	}
+}
+
+// write writes the status the transition t sets.
+func (e *events) write(t schedule.Transition) {
+	if err := e.setStatus(context.Background(), t.Event.MRID, t.To, t.At); err != nil && !errors.Is(err, ErrNoNode) && !errors.Is(err, ieee20305.ErrClosed) {
+		e.s.log.Errorf("updating the status of event %s: %v", t.Event.MRID, err)
 	}
 }
 
@@ -326,7 +349,7 @@ func (s *Server) createResponse(ctx context.Context, r *Request) (string, error)
 	// The callback runs after the lock of the list: it may be slow, or post
 	// a Response itself.
 	if created && s.cfg.OnResponse != nil {
-		s.cfg.OnResponse(ctx, href, r.Doc)
+		callback.Do(s.log, "Config.OnResponse", func() { s.cfg.OnResponse(ctx, href, r.Doc) })
 	}
 	return href, nil
 }

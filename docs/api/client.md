@@ -89,6 +89,8 @@ AttemptMetrics is a Metrics that is also told of each retry of a call: the attem
 ```go
 type Client struct {
 
+	// extensions are the optional interfaces of Config.Metrics.
+
 	// retryPOST is Config.RetryPOST.
 
 }
@@ -183,6 +185,14 @@ func (c *Client) Iterate(ctx context.Context, href string, pageSize uint32, fn f
 ```
 
 Iterate calls fn with every item of the list resource at href, a page of pageSize items at a time (all the server gives when zero), until the list ends or fn returns an error, which Iterate returns. A list longer than Config.MaxListItems fails with ErrProtocol.
+
+#### func (Client) MetricsExtensions
+
+```go
+func (c *Client) MetricsExtensions() MetricsExtensions
+```
+
+MetricsExtensions returns which optional interfaces of Metrics the Config.Metrics of c implements, and so which of their methods the client calls. A wrapper of a Metrics must implement (and forward) them itself: a struct that embeds the Metrics interface implements none.
 
 #### func (Client) Post
 
@@ -363,6 +373,16 @@ Metrics receives the requests of a client, to count and time them: set it as Con
 
 The methods are called synchronously from the goroutines of the calls: they must be safe for concurrent use, quick, and must not block. A method that does not return normally is stopped there: the client logs that at Error level with the stack, and the call goes on as if the method had returned. Embed NopMetrics to implement only some.
 
+### type MetricsExtensions
+
+```go
+type MetricsExtensions struct {
+	Attempt bool // AttemptMetrics
+}
+```
+
+MetricsExtensions are the optional interfaces of Metrics the client found on Config.Metrics, by type assertion.
+
 ### type NopMetrics
 
 ```go
@@ -402,7 +422,17 @@ type NotificationConfig struct {
 	// Codec decodes the notifications; package ieee20305 when nil.
 	Codec Codec
 	// Authorize, when set, decides whether to take a request: by its peer
-	// certificates, say. An error answers 403.
+	// certificates, say. An error answers 403. It is supplemental: the TLS
+	// configuration of the listener (security.ServerTLSConfig) has
+	// verified the sender's chain against its CAs, and Authorize can only
+	// refuse what that accepts; check that the certificate is the
+	// server's, since the CAs may have issued others. It is asked for
+	// every POST (another method is answered 405 without asking), before
+	// the body is read, on the goroutine net/http serves it on, with the
+	// request (r.Context() ends when the sender goes away). A decision
+	// that returns nil after that context ended refuses (503), and one
+	// that panics or calls runtime.Goexit refuses too: net/http closes the
+	// connection. It decides one request; the handler keeps no grant.
 	Authorize func(r *http.Request) error
 	// MaxBytes limits the size of a notification; 1 MiB when zero.
 	MaxBytes int64
@@ -410,6 +440,12 @@ type NotificationConfig struct {
 	// handler remembers, to pass on only new content: 1000 when zero. The
 	// least recently notified is forgotten first.
 	MaxSubscriptions int
+	// OnNotification, when set, receives each request the handler
+	// answered (see NotificationReport), on the goroutine net/http serves
+	// it on, after the status was handed to the http.ResponseWriter. It
+	// must return at once. One that panics is stopped there, and changes
+	// nothing.
+	OnNotification func(NotificationReport)
 }
 ```
 
@@ -444,6 +480,75 @@ func (h *NotificationHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 ```
 
 ServeHTTP takes a notification.
+
+### type NotificationOutcome
+
+```go
+type NotificationOutcome int
+```
+
+NotificationOutcome is how a NotificationHandler answered a request, from a closed set.
+
+```go
+const (
+	// NotificationTaken: passed to the handle function, which returned nil
+	// (201).
+	NotificationTaken NotificationOutcome = iota
+	// NotificationDuplicate: the content of the last notification of its
+	// subscription again: answered 201, not passed on.
+	NotificationDuplicate
+	// NotificationRefused: Authorize refused it (403).
+	NotificationRefused
+	// NotificationEnded: Authorize allowed it after the request ended
+	// (503): not passed on.
+	NotificationEnded
+	// NotificationMethodNotAllowed: not a POST (405).
+	NotificationMethodNotAllowed
+	// NotificationUnsupportedType: a Content-Type that is not XML (415).
+	NotificationUnsupportedType
+	// NotificationTooLarge: over MaxBytes (413).
+	NotificationTooLarge
+	// NotificationInvalid: no Notification, or one that violates the
+	// schema, or a body that could not be read (400).
+	NotificationInvalid
+	// NotificationNotTaken: the handle function returned an error (500), so
+	// that the server sends it again.
+	NotificationNotTaken
+	// NotificationNotAnswered: Authorize or the handle function did not
+	// return normally (a panic or runtime.Goexit), and the handler wrote
+	// no answer; net/http closes the connection. Status is 0.
+	NotificationNotAnswered
+)
+```
+
+#### func (NotificationOutcome) String
+
+```go
+func (o NotificationOutcome) String() string
+```
+
+### type NotificationReport
+
+```go
+type NotificationReport struct {
+	// RemoteAddr is the network address of the sender, as net/http has it:
+	// an address, not an identity (the TLS layer verified the sender's
+	// certificate, which Authorize can check).
+	RemoteAddr string
+	// Subscription is the subscriptionURI of the notification, as the
+	// sender claims it: "" when the handler answered before decoding it.
+	Subscription string
+	// Status is the HTTP status of the answer, or 0 for none.
+	Status  int
+	Outcome NotificationOutcome
+	// Err is the error behind a refusal or failure, for the log of the
+	// application: that of Authorize, of the handle function, of the
+	// decoding or validation.
+	Err error
+}
+```
+
+NotificationReport is a request a NotificationHandler answered: its status was handed to the http.ResponseWriter (that the sender received it is not known). NotificationTaken says that the handle function returned nil, not that the device acted on the notification.
 
 ### type Step
 

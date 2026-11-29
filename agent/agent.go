@@ -34,6 +34,11 @@ var ErrNotStarted = errors.New("agent: not started")
 // methods of the Agent, Close included (see Close). One that does not
 // return normally is stopped there: the agent logs that at Error level
 // with the stack, and goes on as if the function had returned an error.
+// A handler of events that calls runtime.Goexit ends the goroutine that
+// calls it: the agent answers its transition as after an error, logs it,
+// and calls the handler of the next transition on a new goroutine. A
+// function of a poll that calls runtime.Goexit ends the goroutine of Start
+// or Run, which the agent logs; Run's deferred Close still runs.
 type Config struct {
 	// Client talks to the server, with the certificate of the device.
 	// Required.
@@ -74,12 +79,25 @@ type Config struct {
 	// client.NotificationConfig.Authorize): accept only the server's
 	// certificate, say. An error answers 403.
 	NotificationAuthorize func(r *http.Request) error
+	// OnNotification, when set, receives each request the
+	// NotificationHandler answered (see client.NotificationConfig): a
+	// notification taken, a duplicate, a refusal of NotificationAuthorize,
+	// a body refused. A notification of a subscription that is not the
+	// agent's is taken and ignored.
+	OnNotification func(client.NotificationReport)
 	// OnDERControl is called with every transition of the DERControls of
 	// the device's DERPrograms: their receipt, start, end, cancellation
 	// and supersession, as a schedule.Scheduler with randomization and
-	// DER conflicts works them out. The agent posts the Responses the
-	// controls ask for, also when the handler returns an error, which it
-	// logs.
+	// DER conflicts works them out. It decides what the device does with
+	// a control of the server, and the agent posts the Responses the
+	// control asks for from what it returns: after nil, the Response of
+	// the transition (received, started, completed, cancelled,
+	// superseded); after a *ResponseError, a Response of its status (an
+	// opt-out or a rejection, say); after another error, a panic or
+	// runtime.Goexit, which it logs, none that says the device started or
+	// completed the event, and the others. Each transition is a call: the
+	// agent keeps no grant, and the handler decides again at the start of
+	// an event it was told of at its receipt.
 	OnDERControl func(ctx context.Context, t schedule.Transition) error
 	// OnEndDeviceControl, OnTextMessage, OnTimeTariffInterval and
 	// OnSupplyInterruptionOverride are called with the transitions of the
@@ -247,9 +265,19 @@ var errClosed = fmt.Errorf("%w: agent", ieee20305.ErrClosed)
 // normally is stopped here and logged, and call returns the error of
 // that: the agent holds none of its locks when it calls the application.
 func (a *Agent) call(name string, f func() error) (err error) {
+	returned := false
+	defer func() {
+		if !returned {
+			// The function ended the goroutine (runtime.Goexit): say so,
+			// since nothing else will.
+			a.log.Errorf("%s did not return normally: runtime.Goexit", name)
+		}
+	}()
 	if failed := callback.Do(a.log, name, func() { err = f() }); failed != nil {
+		returned = true
 		return failed
 	}
+	returned = true
 	return err
 }
 

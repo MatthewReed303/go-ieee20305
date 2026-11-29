@@ -67,6 +67,19 @@ func run(ctx context.Context, dir, addr string) error {
 				fmt.Printf("response %d to control %X at %s\n", *resp.Status, []byte(resp.Subject), href)
 			}
 		},
+		// The site's own rule, on top of the server's access control: no
+		// device deletes anything here. A refusal is answered 403.
+		Authorizer: func(_ context.Context, req *server.AuthorizationRequest) error {
+			if req.Method == http.MethodDelete {
+				return errors.New("this site keeps what devices create")
+			}
+			return nil
+		},
+		OnAuthorization: func(d server.AuthorizationDecision) {
+			if d.Outcome != server.DecisionAllowed {
+				fmt.Printf("request %d of %s: %s %s %v: %v\n", d.ID, d.LFDI, d.Method, d.Href, d.Outcome, d.Err)
+			}
+		},
 	})
 	if err != nil {
 		return err

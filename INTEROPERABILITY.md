@@ -103,6 +103,16 @@ Where the standard leaves room, the library takes these decisions:
 - **A device owns a bounded number of resources.** A request that would
   create one beyond `server.Config.MaxDeviceResources` is answered 403; the
   standard names no status for it.
+- **A Response says what the device did.** The status of a Response
+  (`Response.status` of sep.xsd: 2 event started, 3 event completed, 4
+  opt-out, 252 rejected invalid, 254 rejected not applicable, and so on)
+  reports the device's handling of the event, and the standard names no
+  status for a device whose handler failed. The agent therefore posts no
+  2 or 3 after an event handler that returned an error, panicked or
+  called `runtime.Goexit`, and a handler chooses the status itself by
+  returning an `*agent.ResponseError`. The Responses that say nothing of
+  the device's action (received, cancelled, superseded, rejected expired)
+  are posted as before.
 
 ## Known deviations
 

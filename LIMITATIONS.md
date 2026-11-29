@@ -11,6 +11,29 @@ and verification in [INTEROPERABILITY.md](INTEROPERABILITY.md).
   ended events are pruned from its scheduler (not from the store) after
   `EventRetention`, and capped lists drop each device's oldest items.
 
+## Decisions and facts
+
+- `server.Config.Authorizer` is asked once per request, about its target:
+  for a GET of a list, about the list. The items of a list are filtered by
+  the server's own access control (what is shared with the client and
+  what it owns), not asked of the Authorizer one by one; to hide an item,
+  refuse the list or keep the item out of what the device may read.
+- What the operator does through `Admin`, and a `Store` itself, are not
+  asked: they are the application's own.
+- `Config.Hooks` replace the server's handling of a request, and its
+  built-in checks of writes; a hook decides for itself. The Authorizer is
+  asked before any hook, and a hook cannot be asked to restrict further.
+- Admission of a TLS connection is the application's `tls.Config`
+  (`security.ServerTLSConfig`): a handshake that fails never reaches the
+  server, and is reported by net/http (`http.Server.ErrorLog`), not by
+  this library.
+- The facts carry no connection key: net/http does not give one. Join a
+  request to its connection with `http.Server.ConnContext` and the
+  request's `RemoteAddr`.
+- The delivery of notifications is reported in aggregate
+  (`server.NotificationMetrics`, by resource), not as a fact per
+  notification.
+
 ## Verification
 
 - Tested against Envoy, GridAPPS-D (server and client), py20305 and EPRI, through

@@ -63,6 +63,28 @@ items, and compare what `runtime.MemStats` counts with a budget derived
 from the limit. `internal/dnsmsg/boundary_test.go` does the same for DNS
 section counts.
 
+The paths that serve every request are pinned with `testing.AllocsPerRun`
+when no optional callback is set, so that a fact or a decision point
+costs nothing unless it is configured: `server`
+`TestServeHTTP_AllocationBudgetUnset` (a GET of `/tm` and of `/dcap`) and
+`client` `TestNotificationHandler_AllocationBudgetUnset`. The budgets were
+measured with go1.26 and go1.27, and the tests skip other versions and the
+race detector.
+
+## Decision points and facts
+
+| What | Covered by |
+|---|---|
+| A refusal of every request has no effect | `server` `TestAuthorizer_RefuseAllSweep`: each method of each resource of both editions, with and without hooks; the store, the hooks, the `FlowPolicy` and `OnResponse` are unchanged |
+| The refusal answers as the error says | `TestAuthorizer_Refusals` |
+| The Authorizer cannot widen | `TestAuthorizer_Supplemental` |
+| A panic or `runtime.Goexit` refuses | `TestAuthorizer_PanicAndGoexit`; `client` `TestNotificationAuthorizeFailures`; `TestNotificationURIAllowedFails` |
+| A decision after `Close` or after its request ended refuses | `TestAuthorizer_LateDecision`; `client` `TestNotificationAuthorizeFailures` |
+| Notifications are decided too | `TestAuthorizer_Notifications` |
+| Facts name their stage, and a fact that panics changes nothing | `TestRequestReports`, `TestStatusOfAbnormalHandling`, `TestOnResponsePanics`; `client` `TestNotificationReports`; `e2e` `TestAgentOnNotification` |
+| Optional interfaces of `Metrics` are found | `TestServerMetricsExtensions`, `client` `TestClientMetricsExtensions` |
+| A failed event handler says nothing it did not do | `e2e` `TestDERHandlerFailureResponses` (error, panic, `ResponseError`), `TestDERHandlerGoexit`; `server` `TestEventMetricsGoexit` |
+
 ## Lifecycle contract
 
 The rows are those of the organisation's contract matrix for types that
