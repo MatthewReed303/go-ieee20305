@@ -313,3 +313,31 @@ func TestEventWriterWithoutEventMetrics(t *testing.T) {
 		}
 	})
 }
+
+// C11. The writer queues a transition for EventMetrics once it has left
+// the code of the application: when EventMetrics can run, the writer is
+// not counted as in that code, so a Close while EventMetrics runs counts
+// EventMetrics alone (AbandonedCallbacks).
+func TestEventMetricsIsQueuedOutsideApplicationCode(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, err := New(Config{Metrics: NopMetrics{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = s.Close() }()
+		var queued, inApp atomic.Int32
+		inApp.Store(-1)
+		s.events.queued = func() {
+			queued.Add(1)
+			inApp.Store(int32(s.goroutines.InApp()))
+		}
+		activeEvent(t, s, 1)
+		synctest.Wait()
+		if queued.Load() != 1 {
+			t.Fatalf("%d transitions queued for EventMetrics, want 1", queued.Load())
+		}
+		if n := inApp.Load(); n != 0 {
+			t.Errorf("%d goroutines in application code when the transition was queued, want 0: the writer still counted as in the Store", n)
+		}
+	})
+}

@@ -40,6 +40,9 @@ func TestGoroutineCounts(t *testing.T) {
 	a.Enter()
 	a.Leave()
 	check(1, 1)
+	if n := g.InApp(); n != 0 {
+		t.Errorf("InApp = %d, want 0", n)
+	}
 	if n := g.Live(); n != 1 {
 		t.Errorf("Live = %d, want 1", n)
 	}
