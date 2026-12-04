@@ -17,6 +17,7 @@ import (
 	ieee20305 "github.com/otfabric/go-ieee20305"
 	"github.com/otfabric/go-ieee20305/internal/callback"
 	"github.com/otfabric/go-ieee20305/internal/leakcheck"
+	"github.com/otfabric/go-ieee20305/tlsccm/internal/gotls"
 )
 
 // heldListener is an inner listener of the application that returns the
@@ -37,7 +38,7 @@ type heldListener struct {
 }
 
 func newHeldListener(open chan struct{}) *heldListener {
-	return &heldListener{conns: make(chan net.Conn, 1), open: open, closed: make(chan struct{})}
+	return &heldListener{conns: make(chan net.Conn, 4), open: open, closed: make(chan struct{})}
 }
 
 func (h *heldListener) Accept() (net.Conn, error) {
@@ -299,5 +300,266 @@ func TestConnectionsAcceptedAsCloseBegins(t *testing.T) {
 				t.Error("the connection whose handshake started after Close is open")
 			}
 		})
+	})
+}
+
+// pipeConn is the server end of a net.Pipe: it tells whether it was
+// closed, and calls onRead, when set, at each Read.
+type pipeConn struct {
+	net.Conn
+	closed atomic.Bool
+	onRead func()
+}
+
+func (p *pipeConn) Read(b []byte) (int, error) {
+	if p.onRead != nil {
+		p.onRead()
+	}
+	return p.Conn.Read(b)
+}
+
+func (p *pipeConn) Close() error {
+	p.closed.Store(true)
+	return p.Conn.Close()
+}
+
+// state returns the goroutines a listener of NewListener counts, the
+// connections in their handshake and the places taken.
+func state(nl net.Listener) (running, handshaking, places int) {
+	l := nl.(*listener)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.running, len(l.handshaking), len(l.pending)
+}
+
+// pipeListener returns a listener of NewListener on h, with a Logger, and
+// a function that gives it the server end of a new pipe and returns the
+// client end.
+func pipeListener(t *testing.T, c testCerts, o Options) (net.Listener, *lineLog, func(onRead func()) (*pipeConn, net.Conn)) {
+	t.Helper()
+	h := newHeldListener(nil)
+	log := &lineLog{}
+	o.Logger = log
+	nl, err := NewListener(h, c.server, c.roots, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return nl, log, func(onRead func()) (*pipeConn, net.Conn) {
+		server, client := net.Pipe()
+		p := &pipeConn{Conn: server, onRead: onRead}
+		h.conns <- p
+		return p, client
+	}
+}
+
+// clientHandshake runs the handshake of the device of c on conn, on a
+// goroutine of its own, and returns its connection and its result.
+func clientHandshake(c testCerts, conn net.Conn) (*gotls.Conn, <-chan error) {
+	cc := gotls.Client(conn, clientConfig(c.device, c.roots, Options{}))
+	done := make(chan error, 1)
+	go func() { done <- cc.Handshake() }()
+	return cc, done
+}
+
+// accepting calls Accept on a goroutine of its own.
+func accepting(nl net.Listener) <-chan net.Conn {
+	ch := make(chan net.Conn, 1)
+	go func() {
+		c, err := nl.Accept()
+		if err != nil {
+			c = nil
+		}
+		ch <- c
+	}()
+	return ch
+}
+
+// A handshake that completes as its timer fires, in both orders. Timer
+// first (the handshake returns, then its timer fires before it is
+// stopped): the connection failed; it is closed, its place and its timer
+// are released, and Accept never returns it. Handshake first (the timer
+// is stopped before it fires): the connection is accepted, and no timer
+// closes it later.
+func TestAHandshakeAndItsTimer(t *testing.T) {
+	// The certificates are made in the bubbles, valid from their time.
+	t.Run("timer first", func(t *testing.T) {
+		defer func() { testHookHandshaken = nil }()
+		synctest.Test(t, func(t *testing.T) {
+			c := newTestCerts(t)
+			testHookHandshaken = func() { time.Sleep(2 * time.Second) }
+			nl, log, dial := pipeListener(t, c, Options{HandshakeTimeout: time.Second})
+			got := accepting(nl)
+			server, client := dial(nil)
+			_, done := clientHandshake(c, client)
+			if err := <-done; err != nil {
+				t.Fatalf("the client's handshake: %v", err)
+			}
+			time.Sleep(3 * time.Second) // past the timer, and the hook
+			synctest.Wait()
+			select {
+			case conn := <-got:
+				t.Fatalf("Accept returned %v", conn)
+			default:
+			}
+			if !server.closed.Load() {
+				t.Error("the connection whose timer fired is open")
+			}
+			if lines := log.got(); len(lines) != 1 || !strings.Contains(lines[0], "no handshake within 1s") {
+				t.Errorf("logged %q", lines)
+			}
+			if r, h, p := state(nl); r != 1 || h != 0 || p != 0 {
+				t.Errorf("running %d, handshaking %d, places %d; want 1 (the accept loop), 0, 0", r, h, p)
+			}
+			_ = client.Close()
+			_ = nl.Close()
+			if conn := <-got; conn != nil {
+				t.Errorf("Accept returned %v after Close", conn)
+			}
+		})
+	})
+	t.Run("handshake first", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c := newTestCerts(t)
+			nl, log, dial := pipeListener(t, c, Options{HandshakeTimeout: time.Second})
+			got := accepting(nl)
+			server, client := dial(nil)
+			cc, done := clientHandshake(c, client)
+			if err := <-done; err != nil {
+				t.Fatalf("the client's handshake: %v", err)
+			}
+			conn := <-got
+			if conn == nil {
+				t.Fatal("Accept returned no connection")
+			}
+			time.Sleep(10 * time.Second)
+			synctest.Wait()
+			if server.closed.Load() {
+				t.Error("the timer closed an accepted connection")
+			}
+			if r, h, p := state(nl); r != 1 || h != 0 || p != 0 {
+				t.Errorf("running %d, handshaking %d, places %d; want 1, 0, 0", r, h, p)
+			}
+			read := make(chan string, 1)
+			go func() {
+				b := make([]byte, 5)
+				n, _ := cc.Read(b)
+				read <- string(b[:n])
+			}()
+			if _, err := conn.Write([]byte("hello")); err != nil {
+				t.Errorf("Write: %v", err)
+			}
+			if s := <-read; s != "hello" {
+				t.Errorf("the client read %q", s)
+			}
+			if lines := log.got(); len(lines) != 0 {
+				t.Errorf("logged %q", lines)
+			}
+			_ = conn.Close()
+			_ = cc.Close()
+			_ = nl.Close()
+		})
+	})
+}
+
+// C5, C6. Peers that send nothing hold their places and their timers
+// within the bound of the listener: one more is closed at once. At the
+// timeout their timers close them, and release their places and
+// themselves.
+func TestStalledPeersAndTheirTimers(t *testing.T) {
+	saved := maxPending
+	maxPending = 2
+	defer func() { maxPending = saved }()
+	synctest.Test(t, func(t *testing.T) {
+		c := newTestCerts(t)
+		nl, log, dial := pipeListener(t, c, Options{HandshakeTimeout: time.Second})
+		var servers []*pipeConn
+		var clients []net.Conn
+		for range 3 {
+			s, cl := dial(nil)
+			servers, clients = append(servers, s), append(clients, cl)
+			synctest.Wait()
+		}
+		if !servers[2].closed.Load() || refusedOf(nl) != 1 {
+			t.Errorf("the connection over the bound: closed %v, refused %d", servers[2].closed.Load(), refusedOf(nl))
+		}
+		// The accept loop, two handshakes and their timers.
+		if r, h, p := state(nl); r != 5 || h != 2 || p != 2 {
+			t.Errorf("running %d, handshaking %d, places %d; want 5, 2, 2", r, h, p)
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		for i, s := range servers[:2] {
+			if !s.closed.Load() {
+				t.Errorf("stalled connection %d is open after the timeout", i)
+			}
+		}
+		if r, h, p := state(nl); r != 1 || h != 0 || p != 0 {
+			t.Errorf("running %d, handshaking %d, places %d; want 1, 0, 0", r, h, p)
+		}
+		if n := len(log.got()); n != 3 {
+			t.Errorf("logged %d entries, want 3 (a refusal and two timeouts)", n)
+		}
+		for _, cl := range clients {
+			_ = cl.Close()
+		}
+		_ = nl.Close()
+	})
+}
+
+// C10. A connection whose Read panics or ends the goroutine in its
+// handshake: the handshake fails, the connection is closed, and its place
+// and its timer are released.
+func TestAConnectionThatFailsInItsHandshake(t *testing.T) {
+	c := newTestCerts(t)
+	for _, tc := range []struct {
+		name string
+		fail func()
+		log  string
+	}{{"panic", func() { panic("read") }, "net.Conn"}, {"Goexit", runtime.Goexit, ""}} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				nl, log, dial := pipeListener(t, c, Options{HandshakeTimeout: time.Second})
+				server, client := dial(tc.fail)
+				synctest.Wait()
+				if !server.closed.Load() {
+					t.Error("the connection is open")
+				}
+				if r, h, p := state(nl); r != 1 || h != 0 || p != 0 {
+					t.Errorf("running %d, handshaking %d, places %d; want 1, 0, 0", r, h, p)
+				}
+				lines := log.got()
+				if tc.log == "" && len(lines) != 0 || tc.log != "" && (len(lines) != 1 || !strings.Contains(lines[0], tc.log)) {
+					t.Errorf("logged %q", lines)
+				}
+				_ = client.Close()
+				_ = nl.Close()
+			})
+		})
+	}
+}
+
+// A connection handshaken and waiting for Accept at Close is closed, and
+// its place released.
+func TestAHandshakenConnectionAtClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newTestCerts(t)
+		nl, _, dial := pipeListener(t, c, Options{})
+		server, client := dial(nil)
+		cc, done := clientHandshake(c, client)
+		if err := <-done; err != nil {
+			t.Fatalf("the client's handshake: %v", err)
+		}
+		go func() { _, _ = io.Copy(io.Discard, cc) }() // the close_notify of the server
+		synctest.Wait()
+		if err := nl.Close(); err != nil {
+			t.Errorf("Close = %v", err)
+		}
+		if !server.closed.Load() {
+			t.Error("the connection waiting for Accept is open")
+		}
+		if r, h, p := state(nl); r != 0 || h != 0 || p != 0 {
+			t.Errorf("running %d, handshaking %d, places %d; want 0, 0, 0", r, h, p)
+		}
+		_ = client.Close()
 	})
 }

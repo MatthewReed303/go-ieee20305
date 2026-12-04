@@ -71,6 +71,10 @@ func sourceOf(a net.Addr) (netip.Prefix, bool) {
 	return p, true
 }
 
+// testHookHandshaken, when set by a test, is called each time a handshake
+// returns, before its timer is stopped.
+var testHookHandshaken func()
+
 // testHookReleased, when set by a test, is called each time a connection
 // releases its place among the pending ones.
 var testHookReleased func()
@@ -303,16 +307,16 @@ func (l *listener) handshake(c net.Conn, release func()) {
 		raw := gc.NetConn()
 		h := l.track(raw)
 		if h == nil {
-			_ = c.Close()
+			_ = closeOf("net.Conn.Close", raw.Close)
 			return
 		}
-		err := gc.Handshake()
-		if l.untrack(raw, h) {
+		expired, err := l.complete(gc, raw, h)
+		if expired {
 			err = fmt.Errorf("no handshake within %v", l.timeout)
 		}
 		if err != nil {
 			addr := c.RemoteAddr().String()
-			_ = c.Close()
+			_ = closeOf("net.Conn.Close", c.Close)
 			release()
 			// A handshake that Close cut short is not the peer's failure.
 			if l.ctx.Err() == nil {
@@ -321,11 +325,36 @@ func (l *listener) handshake(c net.Conn, release func()) {
 			return
 		}
 	}
+	// A connection reaches this point only with its handshake done and its
+	// timer stopped before it fired: no timer closes it later.
 	select {
 	case l.conns <- c:
 	case <-l.ctx.Done():
-		_ = c.Close()
+		_ = closeOf("net.Conn.Close", c.Close)
 	}
+}
+
+// complete runs the handshake of gc, whose connection is raw, and then
+// untracks raw, on every path: a panic in the connection is an error of
+// the handshake, and runtime.Goexit in it closes raw before the goroutine
+// ends. expired reports that the timer fired: the handshake has failed,
+// whatever it returned, since the timer closes raw.
+func (l *listener) complete(gc *gotls.Conn, raw net.Conn, h *inFlight) (expired bool, err error) {
+	returned := false
+	defer func() {
+		if r := recover(); r != nil {
+			err = callback.Recovered("net.Conn", r)
+		} else if !returned {
+			_ = closeOf("net.Conn.Close", raw.Close)
+		}
+		expired = l.untrack(raw, h)
+	}()
+	err = gc.Handshake()
+	returned = true
+	if testHookHandshaken != nil {
+		testHookHandshaken()
+	}
+	return false, err
 }
 
 // track holds raw among the connections in their handshake, for Close to
@@ -361,7 +390,7 @@ func (l *listener) untrack(raw net.Conn, h *inFlight) (expired bool) {
 // timer's goroutine, which track counted.
 func (l *listener) expire(raw net.Conn) {
 	defer l.leave()
-	_ = raw.Close()
+	_ = closeOf("net.Conn.Close", raw.Close)
 }
 
 // Accept returns the next connection whose handshake succeeded.
