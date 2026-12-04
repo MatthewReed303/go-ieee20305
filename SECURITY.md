@@ -123,6 +123,10 @@ What each one is told of the peer, and how it was established:
 - **Provision devices** (`Admin.ProvisionDevice`) and leave
   `InBandRegistration` off unless unknown devices must register themselves;
   an in-band device is not registered until `Admin.Register` is called.
+  The identities of in-band devices are only as bounded as the TLS trust
+  configuration: every certificate the client CAs issue is a device of
+  its own, with a share of the notification workers of its own. Trust
+  only CAs whose certificates the operator controls.
 - **Assign devices to aggregators** (`DeviceSpec.ManagedBy`) and set
   `Config.AssignedDevicesOnly` unless aggregators must register devices
   the operator did not give the server.
@@ -205,7 +209,7 @@ limit of zero in a configuration means the default.
 | `server.Config.MaxListItems`: a list clients post to (in a list of every client, the items of each device) | 1000 | the oldest items are deleted; none when negative |
 | `server.Config.MaxDeviceResources`: the resources one device owns | 100 × `MaxListItems` (100000) | 403, counted in `Server.Stats`; none when negative |
 | `server.Config.NotificationWorkers`: notifications sent at once | 16 | the others wait, for 30 s at most: the attempt then fails as unavailable (`ErrUnavailable`, which the default `NotificationRetry` retries), counted in `Server.Stats` |
-| The notifications of one owner's subscriptions (a device, an aggregator, the operator) sent at once | a quarter of `NotificationWorkers` (4), at least 1 | as for `NotificationWorkers`: the others of that owner wait, for 30 s at most |
+| `server.Config.NotificationWorkersPerOwner`: the notifications of one owner's subscriptions sent at once. An owner is an aggregator with every device it manages, a device no aggregator manages, or the operator | an eighth of `NotificationWorkers` (2), at least 1: it takes 8 owners to hold every worker | as for `NotificationWorkers`: the others of that owner wait, for 30 s at most |
 | `server.Config.NotificationCancelAfter`: a subscription whose notifications fail | 24 h | the subscription is cancelled |
 | One attempt to deliver a notification | 1 min, whatever the `NotificationClient` | the attempt fails |
 | The answer of a notification's receiver | 64 KiB read | the rest is not read |

@@ -396,13 +396,23 @@ type Config struct {
 	// logged; a refusal is counted (Stats.RefusedNotificationURIs).
 	NotificationURIAllowed func(u *url.URL) bool
 	// NotificationWorkers bounds the notifications sent at once: 16 when
-	// zero. The subscriptions of one owner (the device or aggregator that
-	// posted them, or the operator) have at most a quarter of them, and at
-	// least one, at once. An attempt that finds none of its owner's or
-	// none of the server's free within 30 seconds fails with an error that
-	// matches ieee20305.ErrUnavailable, which the default NotificationRetry
+	// zero. The subscriptions of one owner have at most
+	// NotificationWorkersPerOwner of them at once. An owner is the
+	// aggregator that manages the device whose subscriptions they are,
+	// together with every other device it manages and its own
+	// subscriptions; a device no aggregator manages; or the operator. An
+	// attempt that finds none of its owner's or none of the server's free
+	// within 30 seconds fails with an error that matches
+	// ieee20305.ErrUnavailable, which the default NotificationRetry
 	// retries; it is counted (Stats.NotificationSlotTimeouts).
 	NotificationWorkers int
+	// NotificationWorkersPerOwner bounds the notifications of one owner
+	// (see NotificationWorkers) sent at once: an eighth of
+	// NotificationWorkers when zero (2 of the default 16), and at least
+	// one, so that it takes 8 owners to hold every worker; at most
+	// NotificationWorkers; negative is ErrConfiguration. Raise it for an
+	// aggregator whose devices need more at once. Since v0.11.0.
+	NotificationWorkersPerOwner int
 	// NotificationRetry decides whether a notification that could not be
 	// delivered is sent again, and when: when nil, it is sent again while
 	// the listener answers 5xx (503 and 429 included), after a delay that

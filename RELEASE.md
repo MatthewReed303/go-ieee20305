@@ -6,6 +6,55 @@ ends it, is the release's notes. Before v1.0.0 a minor release may change the
 API. From v0.5.0 the nested module tlsccm is released on its own, with its
 notes in [tlsccm/RELEASE.md](tlsccm/RELEASE.md).
 
+## v0.11.0
+
+**Date:** 2026-12-04
+**Previous release:** v0.10.0
+
+### Summary
+
+The server shares its notification workers by the owner that answers for
+the subscriptions: an aggregator together with the devices it manages,
+and an owner holds at most an eighth of the workers (otfabric/engineering
+policy 1.8, CONC-R02). One API addition; two behaviours change, under
+Breaking.
+
+Closes GHSA-p9g8-9pp2-pg83, together with v0.10.0: the devices an
+aggregator registers each had a share of the notification workers of
+their own, so that one aggregator could hold every worker. They now share
+one share with their aggregator, and it takes 8 owners to hold every
+worker.
+
+### Added
+
+- server: `Config.NotificationWorkersPerOwner`, the share of one owner: an eighth of `NotificationWorkers` when zero (2 of the default 16), at least 1, at most `NotificationWorkers`; negative is `ErrConfiguration`.
+
+### Breaking
+
+No API change is incompatible (gorelease against v0.10.0: a compatible addition). Two behaviours change:
+
+- server: **an aggregator and every device it manages share one share** of the notification workers. Before, each device, whether the operator assigned it to the aggregator (`DeviceSpec.ManagedBy`) or the aggregator registered it, had a share of its own. A device no aggregator manages keeps its own share; the operator's subscriptions share one.
+- server: **the share of an owner is an eighth of `NotificationWorkers`** (2 of the default 16), where it was a quarter (4). The others of that owner wait, for 30 s at most, as before; under the default `NotificationRetry` a notification that found no worker in that time is sent again after its delay.
+
+Who notices: a server with aggregators whose devices' listeners answer slowly, or with many subscriptions changing at once. It sets `NotificationWorkersPerOwner` (and `NotificationWorkers`):
+
+```go
+srv, err := server.New(server.Config{NotificationWorkers: 64, NotificationWorkersPerOwner: 16})
+```
+
+Consumers (otfabric/engineering `audit/dependency-graph.md`): ieee20305ctl and ieee20305-interop's own adapter set neither field; neither needs a code change.
+
+### Documentation
+
+- SECURITY.md: the identities of devices that register in band are only as bounded as the TLS trust configuration: every certificate the client CAs issue is an owner of its own. LIMITATIONS.md: the residual of the share (8 owners hold every worker). The comment of `Config.NotificationWorkers` (docs/api regenerated).
+
+### Tests
+
+- `server/owner_share_internal_test.go` (`testing/synctest`, a Transport without a network): `TestNotificationShareOfAnAggregator` (C5: an aggregator registers EndDevices for 8 LFDIs it makes up, through the server's handler, with subscriptions whose listeners do not answer; they hold 2 of the 16 workers together, and a device of the server's own is notified at once); `TestNotificationEightOwnersFillTheWorkers` (C5: 8 independent devices hold 2 workers each, all 16; a ninth gets none). Both fail on v0.10.0.
+- `server/owner_share_option_internal_test.go`: `TestNotificationWorkersPerOwner` (the default, the bound, `ErrConfiguration`).
+
+---
+
 ## v0.10.0
 
 **Date:** 2026-12-04
