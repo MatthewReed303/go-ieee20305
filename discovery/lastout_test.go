@@ -208,3 +208,30 @@ func TestBrowseQueueFull(t *testing.T) {
 		t.Error("a query with the queue full was not dropped")
 	}
 }
+
+// C1. Requeries that find the queue full while the transport holds a write
+// are dropped and logged; browsing goes on.
+func TestBrowseRequeriesWhileTheTransportHolds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		open := make(chan struct{})
+		s := &stuckTransport{node: newBus().join(), open: open, holdWrite: 2}
+		w := &warnings{}
+		ctx, cancel := context.WithCancel(context.Background())
+		ch, err := Browse(ctx, BrowseOptions{Transport: s, Logger: w})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The first requery is held, the next browseQueue queued, and the
+		// one after dropped: requeries come at most an hour apart.
+		time.Sleep(time.Duration(browseQueue+2) * maxRequery)
+		synctest.Wait()
+		if !w.has("sending a query") {
+			t.Error("a requery that found the queue full was not logged")
+		}
+		cancel()
+		for range ch {
+		}
+		close(open)
+		synctest.Wait()
+	})
+}
