@@ -6,7 +6,7 @@ Pure Go IEEE 2030.5 (Smart Energy Profile 2.0) library, editions 2018 and 2023, 
 
 ## Organisation standards
 
-This repository follows **otfabric/engineering policy 1.7**, profile **protocol-library** (`.otfabric/policy.yaml`, mode `enforce`). Where this file and the organisation standards disagree, this file wins here: say so in your report.
+This repository follows **otfabric/engineering policy 1.9**, profile **protocol-library** (`.otfabric/policy.yaml`, mode `enforce`). Where this file and the organisation standards disagree, this file wins here: say so in your report.
 
 ## Where the truth lives
 
