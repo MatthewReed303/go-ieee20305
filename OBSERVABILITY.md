@@ -108,7 +108,7 @@ What a limit leaves out is counted where it happens, and read on demand:
 |---|---|
 | `Agent.EventStats(fs)` | `Refused`: the events of the polls the agent left out beyond `Config.MaxEvents`. `Coalesced`, `Dropped`: the transitions a handler did not get because it had fallen behind |
 | `Scheduler.Stats()` | the same, for one `schedule.Scheduler` |
-| `Server.Stats()` | `RefusedResources`: the resources clients were refused beyond `Config.MaxDeviceResources`. `TrimmedResources`: the items of lists clients post to that the server deleted to keep `Config.MaxListItems`. `RefusedNotificationURIs`: the notificationURIs `Config.NotificationURIAllowed` refused, at a POST or PUT and before deliveries |
+| `Server.Stats()` | `RefusedResources`: the resources clients were refused beyond `Config.MaxDeviceResources`. `TrimmedResources`: the items of lists clients post to that the server deleted to keep `Config.MaxListItems`. `RefusedNotificationURIs`: the notificationURIs `Config.NotificationURIAllowed` refused, at a POST or PUT and before deliveries. `NotificationSlotTimeouts`: the attempts to deliver a notification that found no slot within 30 s, of their owner's share or of `Config.NotificationWorkers` |
 
 ### A Prometheus adapter, in your code
 

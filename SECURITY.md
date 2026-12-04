@@ -204,7 +204,8 @@ limit of zero in a configuration means the default.
 | `s`, `l` of a list request | 0 to 2^32-1 | 400 outside; a start beyond the list gives an empty page |
 | `server.Config.MaxListItems`: a list clients post to (in a list of every client, the items of each device) | 1000 | the oldest items are deleted; none when negative |
 | `server.Config.MaxDeviceResources`: the resources one device owns | 100 × `MaxListItems` (100000) | 403, counted in `Server.Stats`; none when negative |
-| `server.Config.NotificationWorkers`: notifications sent at once | 16 | the others wait |
+| `server.Config.NotificationWorkers`: notifications sent at once | 16 | the others wait, for 30 s at most: the attempt then fails as unavailable (`ErrUnavailable`, which the default `NotificationRetry` retries), counted in `Server.Stats` |
+| The notifications of one owner's subscriptions (a device, an aggregator, the operator) sent at once | a quarter of `NotificationWorkers` (4), at least 1 | as for `NotificationWorkers`: the others of that owner wait, for 30 s at most |
 | `server.Config.NotificationCancelAfter`: a subscription whose notifications fail | 24 h | the subscription is cancelled |
 | One attempt to deliver a notification | 1 min, whatever the `NotificationClient` | the attempt fails |
 | The answer of a notification's receiver | 64 KiB read | the rest is not read |
