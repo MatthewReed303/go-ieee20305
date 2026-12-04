@@ -55,7 +55,9 @@ type events struct {
 	// observed is the queue of the transitions written, for EventMetrics
 	// (nil without one); dropped counts those it had no room for.
 	// stopObserve ends observe.
-	observed    chan schedule.Transition
+	observed chan schedule.Transition
+	// queued, when set (by tests), runs on the writer after observe1.
+	queued      func()
 	dropped     atomic.Uint64
 	stopObserve chan struct{}
 	stopOnce    sync.Once
@@ -188,17 +190,24 @@ func (e *events) run(t *track.Goroutine) {
 			break
 		}
 		t.Enter()
-		e.contain(tr)
+		written := e.contain(tr)
 		t.Leave()
+		// EventMetrics is told once the writer has left the code of the
+		// application: a Close while EventMetrics runs counts only the
+		// goroutines that are still in that code.
+		if written {
+			e.observe1(tr)
+		}
 	}
 	ended = true
 }
 
 // contain writes the status the transition t sets, and stops there a panic
 // of the code of the application it calls (the Store): the status of that
-// transition is left unwritten. The failure is logged at Error level and
-// counted, and the writer goes on with the next transition.
-func (e *events) contain(t schedule.Transition) {
+// transition is left unwritten, and contain returns false. The failure is
+// logged at Error level and counted, and the writer goes on with the next
+// transition.
+func (e *events) contain(t schedule.Transition) (written bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			e.failed.Add(1)
@@ -206,7 +215,7 @@ func (e *events) contain(t schedule.Transition) {
 		}
 	}()
 	e.write(t)
-	e.observe1(t)
+	return true
 }
 
 // write writes the status the transition t sets.
@@ -226,6 +235,9 @@ func (e *events) observe1(t schedule.Transition) {
 	case e.observed <- t:
 	default:
 		e.dropped.Add(1)
+	}
+	if e.queued != nil {
+		e.queued()
 	}
 }
 

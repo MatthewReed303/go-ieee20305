@@ -588,14 +588,16 @@ func TestAuthorizer_Notifications(t *testing.T) {
 	if _, err := h.srv.Admin().AssignFSA(ctx, h.id("dev"), examples.FunctionSetAssignments(0)); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, func() bool { return len(snk.received()) == 1 })
+	// A Create changes the list's node and its members: the worker may
+	// take the first change before the second comes, and notify twice.
+	waitFor(t, func() bool { return len(snk.received()) >= 1 })
 	refuse.Store(true)
 	if _, err := h.srv.Admin().AssignFSA(ctx, h.id("dev"), examples.FunctionSetAssignments(1)); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, func() bool { return len(snk.received()) == 2 })
 	waitFor(t, gone(h, sub))
-	last := snk.received()[1]
+	got := snk.received()
+	last := got[len(got)-1]
 	n, err := ieee20305.Decode([]byte(last))
 	note, ok := n.(*ieee20305.Notification)
 	if err != nil || !ok || note.Status != server.NotificationCancelled || note.Resource != nil {

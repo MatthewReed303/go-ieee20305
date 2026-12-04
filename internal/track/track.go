@@ -104,6 +104,14 @@ func (g *Goroutines) WaitLibrary() {
 	g.mu.Unlock()
 }
 
+// InApp returns the goroutines that run application code now: those that
+// Close, if it were called now, would not wait for.
+func (g *Goroutines) InApp() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.live - g.busy
+}
+
 // Live returns the goroutines that have not ended.
 func (g *Goroutines) Live() int {
 	g.mu.Lock()
