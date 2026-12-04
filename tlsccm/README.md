@@ -32,7 +32,14 @@ not used and a peer must send `signature_algorithms`. The client refuses a
 server that picks a curve other than P-256.
 
 Handshakes are bounded by `Options.HandshakeTimeout` (10 s), and their
-failures go to `Options.Logger` at Warn.
+failures go to `Options.Logger` at Warn. The listener holds at most 1024
+connections before `Accept` returns them, in their handshake or waiting for
+`Accept`; a connection over that is closed as soon as it is accepted, and
+logged. The `Logger` is called on a goroutine of the listener's own, after
+the connection is closed: no connection waits for it. When it does not keep
+up, an entry that finds 64 waiting is dropped, and the number dropped is
+logged after the next entry; an entry whose call panics is lost. `Close`
+waits for a call of the `Logger` in progress for at most a second.
 
 ## The copy of crypto/tls
 

@@ -169,7 +169,7 @@ each may do:
 | `server.NotificationMetrics` | the goroutine that delivers the notifications of the subscription | that subscription waits | yes: that `Close` does not wait for the deliveries |
 | `server.EventMetrics` | the one goroutine that writes the states of the events | no other state is written | yes: that `Close` does not wait for it |
 | `client.Metrics`, `client.AttemptMetrics` | the goroutine of the call of the client | the call waits | n/a |
-| `ieee20305.Logger` | any of them | what logs waits | no |
+| `ieee20305.Logger` | any of them; for `tlsccm.NewListener`, a goroutine of the listener's own (see [tlsccm](tlsccm/README.md)) | what logs waits; a `tlsccm` listener waits for nothing: an entry that finds 64 waiting is dropped and counted | no |
 
 A handler, a `Metrics` method or `Readings` that does not return normally
 is stopped where the library calls it. The library logs that at Error
