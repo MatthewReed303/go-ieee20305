@@ -177,7 +177,7 @@ func TestInternalEdges(t *testing.T) {
 	}
 	tmpl := &profileEndDevice{}
 	tmpl.ChangedTime = 42
-	href, err := s.newEndDevice(ctx, testLFDI, tmpl)
+	href, err := s.newEndDevice(ctx, testLFDI, tmpl, "")
 	if err != nil {
 		t.Fatal(err)
 	}

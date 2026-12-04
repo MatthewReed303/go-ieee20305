@@ -634,15 +634,10 @@ func (n *notifier) post(ctx context.Context, owner, uri string, body []byte) err
 // shareKey returns the owner whose share the subscriptions of the device
 // owner take: the aggregator that manages the device, so that the devices
 // an aggregator registers, whatever their number, share one share with it;
-// otherwise the device itself ("" for the operator).
-func (n *notifier) shareKey(owner string) string {
-	n.s.mu.Lock()
-	defer n.s.mu.Unlock()
-	if m := n.s.devices[owner].ManagedBy; m != "" {
-		return m
-	}
-	return owner
-}
+// one for all the devices the server has no record of (Unrecorded);
+// otherwise the device itself ("" for the operator). It is the budget of
+// the device's resources (budgetOf).
+func (n *notifier) shareKey(owner string) string { return n.s.budgetOf(owner) }
 
 // acquire takes a slot of the share of owner, and then one of the server,
 // and returns the func that releases both. An owner holds at most n.share

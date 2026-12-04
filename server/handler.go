@@ -157,6 +157,10 @@ func (s *Server) serve(ctx context.Context, w http.ResponseWriter, r *http.Reque
 	if err != nil {
 		return err
 	}
+	if isRecord(node.Resource) {
+		// The server's own record of a device: no resource of clients.
+		return httpError(http.StatusNotFound, "%s", r.URL.Path)
+	}
 	if sw, ok := w.(*statusWriter); ok {
 		sw.resource = node.Resource
 	}

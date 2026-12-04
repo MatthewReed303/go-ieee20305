@@ -13,11 +13,13 @@ notes in [tlsccm/RELEASE.md](tlsccm/RELEASE.md).
 
 ### Summary
 
-The server shares its notification workers by the owner that answers for
-the subscriptions: an aggregator together with the devices it manages,
-and an owner holds at most an eighth of the workers (otfabric/engineering
-policy 1.8, CONC-R02). One API addition; two behaviours change, under
-Breaking.
+The server shares its notification workers and its resource budget by the
+owner that answers for them: an aggregator together with the devices it
+manages. An owner holds at most an eighth of the workers (otfabric/engineering
+policy 1.8, CONC-R02), an aggregator registers a bounded number of
+devices, and the server keeps in its store which aggregator manages each
+device, so that these bounds hold across restarts. Two API additions;
+five behaviours change, under Breaking.
 
 Closes GHSA-p9g8-9pp2-pg83, together with v0.10.0: the devices an
 aggregator registers each had a share of the notification workers of
@@ -25,33 +27,56 @@ their own, so that one aggregator could hold every worker. They now share
 one share with their aggregator, and it takes 8 owners to hold every
 worker.
 
+Closes GHSA-r74g-66rp-333v, together with v0.7.0: the devices an aggregator
+registers each had a resource budget of their own, and their number had no
+bound. An aggregator now registers at most `Config.MaxManagedDevices`
+devices the server was not given, and it and every device it manages have
+one budget of `Config.MaxDeviceResources` together. Both this and the
+share of the notification workers hold across restarts with a persistent
+store: the server records in the store which aggregator manages each
+device, and a device it finds without a record creates no resources.
+
 ### Added
 
 - server: `Config.NotificationWorkersPerOwner`, the share of one owner: an eighth of `NotificationWorkers` when zero (2 of the default 16), at least 1, at most `NotificationWorkers`; negative is `ErrConfiguration`.
+- server: `Config.MaxManagedDevices`, the devices one aggregator registers that the server was not given: 1000 when zero; no cap when negative. Its comment documents the records of devices. A registration beyond it is refused with 403, as a request beyond `MaxDeviceResources` is (`OutcomeResourceLimit`), and counted in `Stats.RefusedResources`. The devices the operator assigned the aggregator do not count.
 
 ### Breaking
 
-No API change is incompatible (gorelease against v0.10.0: a compatible addition). Two behaviours change:
+No API change is incompatible (gorelease against v0.10.0: compatible additions). Five behaviours change:
 
 - server: **an aggregator and every device it manages share one share** of the notification workers. Before, each device, whether the operator assigned it to the aggregator (`DeviceSpec.ManagedBy`) or the aggregator registered it, had a share of its own. A device no aggregator manages keeps its own share; the operator's subscriptions share one.
 - server: **the share of an owner is an eighth of `NotificationWorkers`** (2 of the default 16), where it was a quarter (4). The others of that owner wait, for 30 s at most, as before; under the default `NotificationRetry` a notification that found no worker in that time is sent again after its delay.
 
-Who notices: a server with aggregators whose devices' listeners answer slowly, or with many subscriptions changing at once. It sets `NotificationWorkersPerOwner` (and `NotificationWorkers`):
+- server: **an aggregator and every device it manages own at most `MaxDeviceResources` together** (100000 by default). Before, each device had that budget of its own. A request beyond it is refused with 403 and counted, as before; the EndDevice of a device the aggregator registers now counts against it too, and its registration is refused when it does not fit.
+- server: **an aggregator registers at most `MaxManagedDevices` (1000) devices the server was not given**; the next registration is refused with 403. Before, the number had no bound. A device the operator removes (`Admin.RemoveDevice`) or the aggregator deletes frees its place.
+- server: **the server keeps a record of each device in its store**, written before the device's EndDevice: a `Node` at `/_device/<LFDI>` without a `Value`, whose `Resource` (`_RegisteredDevice`, `_AssignedDevice` or `_Device`) says whether an aggregator manages the device and whose `Owner` is that aggregator (one of its resources). No client reads it (404). A `Store` of the application keeps it as any node; one that keeps only the resources it knows must keep these too. After a restart, a device an aggregator registered is still its own, and counts against both caps; a record left without an EndDevice by a registration that did not finish is deleted at the next start. **A device whose EndDevice the server finds without a record**, as in a store written by v0.10.0 or before, **creates no resources** (403, counted) and shares one share of the notification workers with the other such devices, until the operator provisions it (`Admin.ProvisionDevice`, which an application that provisions its devices at each start does) or the device posts its EndDevice itself.
+
+Who notices: a server with aggregators whose devices' listeners answer slowly, or with many subscriptions changing at once, sets `NotificationWorkersPerOwner` (and `NotificationWorkers`). A server whose aggregators register more than 1000 devices, or whose aggregators' devices together own more than one device's budget, sets `MaxManagedDevices` and `MaxDeviceResources`; the latter is also the budget of a device no aggregator manages.
 
 ```go
-srv, err := server.New(server.Config{NotificationWorkers: 64, NotificationWorkersPerOwner: 16})
+srv, err := server.New(server.Config{
+	NotificationWorkers: 64, NotificationWorkersPerOwner: 16,
+	MaxManagedDevices: 5000, MaxDeviceResources: 1_000_000,
+})
 ```
 
-Consumers (otfabric/engineering `audit/dependency-graph.md`): ieee20305ctl and ieee20305-interop's own adapter set neither field; neither needs a code change.
+A server with a persistent `Store` provisions its devices again after the upgrade (`Admin.ProvisionDevice`), as it does at each start to give them their roles, or has them post their EndDevice; until then the devices of a store written by v0.10.0 create no resources.
+
+Consumers (otfabric/engineering `audit/dependency-graph.md`): ieee20305ctl (`internal/site/site.go`) and ieee20305-interop's own adapter (`own/go-ieee20305/server.go`) set none of these fields and use the default in-memory store, so no record is ever missing at their start; neither needs a code change.
 
 ### Documentation
 
-- SECURITY.md: the identities of devices that register in band are only as bounded as the TLS trust configuration: every certificate the client CAs issue is an owner of its own. LIMITATIONS.md: the residual of the share (8 owners hold every worker). The comment of `Config.NotificationWorkers` (docs/api regenerated).
+- SECURITY.md: the identities of devices that register in band are only as bounded as the TLS trust configuration: every certificate the client CAs issue is an owner of its own. LIMITATIONS.md: the residual of the share (8 owners hold every worker), and that of an aggregator's budget (one per aggregator, across restarts). SECURITY.md: the limits table, the aggregator's bounds and the records of devices. The comments of `Config.NotificationWorkers` and `Config.MaxDeviceResources` (docs/api regenerated).
 
 ### Tests
 
 - `server/owner_share_internal_test.go` (`testing/synctest`, a Transport without a network): `TestNotificationShareOfAnAggregator` (C5: an aggregator registers EndDevices for 8 LFDIs it makes up, through the server's handler, with subscriptions whose listeners do not answer; they hold 2 of the 16 workers together, and a device of the server's own is notified at once); `TestNotificationEightOwnersFillTheWorkers` (C5: 8 independent devices hold 2 workers each, all 16; a ninth gets none). Both fail on v0.10.0.
 - `server/owner_share_option_internal_test.go`: `TestNotificationWorkersPerOwner` (the default, the bound, `ErrConfiguration`).
+- `server/managed_budget_internal_test.go` (through the server's handler): `TestRegistrationsOfAnAggregatorCapped` (an aggregator registers EndDevices for 1000 LFDIs it makes up; the 1001st is refused with 403 and counted), `TestRegistrationsOfAnAggregatorWithinItsBudget` (with a budget of five EndDevices, the aggregator's own and four more, the fifth it registers is refused and leaves nothing), `TestDevicesOfAnAggregatorShareItsBudget` (once one device of the aggregator used the budget up, a post for another is refused; a device of its own keeps its budget). All three fail on v0.10.0.
+- `server/managed_option_internal_test.go`: `TestMaxManagedDevices` (the option, devices the operator assigned do not count, a removed device frees its place, no cap when negative).
+- `server/managed_restart_internal_test.go` (a new server on the store of the first): `TestRegistrationsOfAnAggregatorAfterARestart` (after 1000 registrations and a restart, the aggregator still acts for its devices and its 1001st registration is refused), `TestDevicesOfAnAggregatorShareItsBudgetAfterARestart`. Both fail on v0.10.0.
+- `server/managed_record_internal_test.go`: `TestDeviceWithoutARecord` (devices whose records are gone, as in a store of v0.10.0, create nothing and share one share until provisioned or until they post their EndDevice; a record without an EndDevice is deleted at start; a GET of a record is 404), `TestRecordFaults`, `TestRecordFaultsOfAKnownDevice`, `TestRegistrationWithACountThatFails` (a store that fails to keep, delete or count).
 
 ---
 

@@ -94,13 +94,14 @@ func (s *Server) newParts(resource, href string, v any, owner string) ([]*Node, 
 
 // createItem stores v as a new item of the list node, owned by owner, with
 // its parts, and returns its href. When capped, the item and its parts
-// count against the resources of the owner, and the item is refused when
-// they do not fit (room).
+// count against the resources of the owner (budgetOf), and the item is
+// refused when they do not fit (room).
 func (s *Server) createItem(ctx context.Context, list *Node, v any, owner string, capped bool) (string, error) {
 	resource := itemResource(list.Resource)
 	if capped && owner != "" {
-		defer s.lockOwner(owner)()
-		if err := s.room(ctx, owner, 1+s.partCount(list.Resource)); err != nil {
+		budget := s.budgetOf(owner)
+		defer s.lockBudget(budget)()
+		if err := s.room(ctx, budget, 1+s.partCount(list.Resource)); err != nil {
 			return "", err
 		}
 	}

@@ -290,7 +290,7 @@ func TestDeviceResourcesOfPlainStore(t *testing.T) {
 	if err != nil || want == 0 {
 		t.Fatalf("the device owns %d nodes, %v", want, err)
 	}
-	if got, err := s.owned(ctx, owner); err != nil || got != want {
+	if got, err := s.ownedBy(ctx, owner); err != nil || got != want {
 		t.Fatalf("owned = %d, %v; want %d", got, err, want)
 	}
 	list, err := s.store.Get(ctx, ed+"/lel")
@@ -310,14 +310,14 @@ func TestDeviceResourcesOfPlainStore(t *testing.T) {
 	if he := asHTTPError(err); err == nil || he.Status != http.StatusForbidden || !errors.Is(err, ieee20305.ErrForbidden) {
 		t.Fatalf("POST at the cap: %v", err)
 	}
-	if got, _ := s.owned(ctx, owner); got != 20 || s.Stats().RefusedResources != 1 {
+	if got, _ := s.ownedBy(ctx, owner); got != 20 || s.Stats().RefusedResources != 1 {
 		t.Fatalf("%d resources, %d refused; want 20, 1", got, s.Stats().RefusedResources)
 	}
 	// The count fails with the store: its first call lists the hrefs, its
 	// second reads a node.
 	for n := 1; n <= 2; n++ {
 		f.arm(n)
-		if _, err := s.owned(ctx, owner); !errors.Is(err, errFault) {
+		if _, err := s.ownedBy(ctx, owner); !errors.Is(err, errFault) {
 			t.Errorf("owned with a store that fails its call %d: %v", n, err)
 		}
 		f.arm(n)

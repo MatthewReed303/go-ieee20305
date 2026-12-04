@@ -22,7 +22,8 @@ import (
 // an aggregator, whose requests carry the header X-Test-Peer: agg.
 type ownerHarness struct {
 	*shareHarness
-	agg security.LFDI
+	agg     security.LFDI
+	aggCert *x509.Certificate
 }
 
 func newOwnerHarness(t *testing.T, cfg Config) *ownerHarness {
@@ -35,6 +36,12 @@ func newOwnerHarness(t *testing.T, cfg Config) *ownerHarness {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return newOwnerHarnessOf(t, cfg, aggCert)
+}
+
+// newOwnerHarnessOf is newOwnerHarness with the aggregator of aggCert.
+func newOwnerHarnessOf(t *testing.T, cfg Config, aggCert *x509.Certificate) *ownerHarness {
+	t.Helper()
 	ls := &listeners{release: make(chan struct{}), held: make(chan string, 64), got: make(chan string, 64)}
 	cfg.NotificationClient = &http.Client{Transport: ls}
 	cfg.NotificationURIAllowed = func(*url.URL) bool { return true }
@@ -48,7 +55,7 @@ func newOwnerHarness(t *testing.T, cfg Config) *ownerHarness {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := &ownerHarness{shareHarness: &shareHarness{s: s, ls: ls, eds: map[security.LFDI]string{}}, agg: security.CertificateLFDI(aggCert)}
+	h := &ownerHarness{shareHarness: &shareHarness{s: s, ls: ls, eds: map[security.LFDI]string{}}, agg: security.CertificateLFDI(aggCert), aggCert: aggCert}
 	if _, err := s.Admin().ProvisionDevice(context.Background(), DeviceSpec{LFDI: h.agg, Role: RoleAggregator}); err != nil {
 		t.Fatal(err)
 	}
