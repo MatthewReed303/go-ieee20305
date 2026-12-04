@@ -397,6 +397,11 @@ func NewMulticastTransport(ifi *net.Interface) (PacketTransport, error)
 `Service` is a resolved `_smartenergy._tcp` instance; `Service.DcapURL()`
 is the URL of its DeviceCapability. `ErrNoDcap` matches `ErrProtocol`.
 
+`Advertisement.Close` waits for the goodbyes 1 s at most (then an error
+matching `ErrTimeout`); `Advertisement.AbandonedCallbacks` counts a
+`WritePacket` it did not wait for, and `Advertisement.DroppedAnswers` the
+answers dropped while 32 waited for the transport.
+
 ## Packages `csipaus`, `csipaus/csipserver`, `csipaus/csipclient`
 
 - `csipaus`: the CSIP-AUS v1.3 types (generated): `DERControl`,

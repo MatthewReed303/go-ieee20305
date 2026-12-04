@@ -196,8 +196,11 @@ that writes the states of the events, a `Store` that panics is logged at
 Error level and leaves the state of that transition unwritten, and the
 writer goes on with the next. Elsewhere, other code
 the application gives the library (a `Store`, `Hooks`, a `FlowPolicy`, a
-`RetryPolicy`, a `Clock`, a `PacketTransport`) is not stopped: it must
-return.
+`RetryPolicy`, a `Clock`, a `PacketTransport`'s `ReadPacket` and
+`Close`) is not stopped: it must return. A `PacketTransport.WritePacket`
+that panics fails its packet, which is logged at Warn level; one that
+ends its goroutine is logged at Error level, and the advertisement goes
+on on a new goroutine.
 
 A `Close` does not wait for these callbacks, on any goroutine: it waits
 until none of the library's goroutines runs library code, and counts

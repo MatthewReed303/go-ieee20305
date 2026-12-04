@@ -217,7 +217,7 @@ request, subscription, event write or function set.
 | agent `Readings` | data provider | mirror | none | the agent | `Run`'s | `Run` returns without it, counted (`AbandonedCallbacks`) |
 | client `RetryPolicy`, `Metrics`, `HTTPClient`, `Logger` | policy, observation, transport | the caller's | none (the client holds no lock) | the client | the call's | the call waits |
 | client `NotificationHandler` `handle`, `Authorize`, `OnNotification` | notification, authorization, observation | request | none; `handle` holds its subscription's turn, which another notification of it waits for within its request | the handler itself | the request's | the subscription's next notifications wait within their requests, then 503 |
-| `discovery` `PacketTransport` | transport | the advertisement's goroutines | the advertisement's lock across `WritePacket` (open: SEP-9) | — | — | holds the advertisement |
+| `discovery` `PacketTransport` | transport | `Advertise` (the first announcement); then one sender goroutine for `WritePacket`, the reader for `ReadPacket` | none | `Close` | — | a `WritePacket` that blocks holds the packets after it: answers beyond 32 waiting are dropped and counted (`DroppedAnswers`); `Close` waits 1 s for the goodbyes, then closes the transport and returns an error matching `ErrTimeout`, the sender counted (`AbandonedCallbacks`) |
 | `tlsccm` `Logger`, inner `net.Listener` | observation, transport | the listener's log goroutine; accept | none | — | — | entries beyond the 64 waiting are dropped and their number logged; `Close` waits for a call 1 s at most |
 
 **Abandoned execution across restarts:** none. A closed `Server` or

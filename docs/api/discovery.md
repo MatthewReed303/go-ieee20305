@@ -115,7 +115,19 @@ AdvertiseOptions configures Advertise.
 ```go
 type Advertisement struct {
 
-	// serialises sends with closing
+	// mu orders the packets queued for the sender with closing: after
+	// Close sets closed, nothing is queued but the goodbyes. No lock is
+	// held while the transport writes.
+
+	// an announcement for the sender, or nil
+	// announcement is the announcement of the records, encoded.
+
+	// the goodbyes for the sender, or nil
+
+	// The sender writes every packet after the first announcement
+	// (sender). byeSent is closed once the goodbyes were written, or
+	// failed, with byeErr; gone once Close gave up waiting for them and
+	// closed the transport. live counts the senders running.
 
 }
 ```
@@ -132,6 +144,16 @@ Advertise announces s as an IEEE 2030.5 server with multicast DNS: it sends two 
 
 s needs an Instance, a Port and a TXT record with a dcap path starting with "/"; "txtvers=1" is added when missing. Host is put in the .local domain and defaults to the host name of the system; Addrs default to the addresses of the interfaces (see AdvertiseOptions.Interface). The service is announced under ServiceType and each of its Subtypes. Advertise does not probe for name conflicts (RFC 6762, section 8).
 
+Advertise writes the first announcement itself, and returns its error. After that one goroutine of the advertisement writes every packet, in order, with no lock held: a WritePacket that blocks holds the packets after it, never the reading of queries or Close. Answers wait for it in a queue of answerQueue (32); one that finds the queue full is dropped and counted (DroppedAnswers).
+
+#### func (Advertisement) AbandonedCallbacks
+
+```go
+func (a *Advertisement) AbandonedCallbacks() int
+```
+
+AbandonedCallbacks returns, once Close has returned, the goroutines of the advertisement still in the transport's WritePacket: Close did not wait for them. Zero before Close and once they have returned. Since v0.13.0.
+
 #### func (Advertisement) Close
 
 ```go
@@ -139,6 +161,16 @@ func (a *Advertisement) Close() error
 ```
 
 Close sends goodbyes for the records of the advertisement, stops answering queries and closes the transport. It returns the error of sending the goodbyes or closing the transport, the same on every call: it may be called more than once, and from several goroutines at once.
+
+The goodbyes are written after the packets queued before them. Close waits for them for at most one second: when the transport has not written them by then (a WritePacket that blocks), Close closes the transport all the same and its error matches ieee20305.ErrTimeout. The goroutine still in WritePacket is not waited for: AbandonedCallbacks counts it until it returns, and it writes nothing more. Since v0.13.0; before, Close waited for every WritePacket in progress and for the goodbyes without a bound.
+
+#### func (Advertisement) DroppedAnswers
+
+```go
+func (a *Advertisement) DroppedAnswers() uint64
+```
+
+DroppedAnswers returns the answers to queries that were dropped because answerQueue (32) answers already waited for the transport. Since v0.13.0.
 
 #### func (Advertisement) Service
 
