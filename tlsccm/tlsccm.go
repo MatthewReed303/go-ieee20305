@@ -51,6 +51,14 @@ type Options struct {
 	// HandshakeTimeout bounds a handshake: 10s when zero; negative is
 	// ErrConfiguration.
 	HandshakeTimeout time.Duration
+	// MaxPendingPerSource bounds the connections of one source that a
+	// listener holds before Accept returns them (see NewListener): 64 when
+	// zero, a sixteenth of the 1024 it holds in all; negative is
+	// ErrConfiguration; more than 1024 counts as 1024. A source is an IPv4
+	// address, or the /64 prefix of an IPv6 address. Raise it for clients
+	// that reach the server through one address (a NAT, a proxy) and open
+	// more connections at once. Since v0.5.0.
+	MaxPendingPerSource int
 	// Logger receives the handshake failures of a listener, and the
 	// connections it refuses, at Warn (see ieee20305.Logger), on a
 	// goroutine of its own (see NewListener); none when nil.
@@ -62,6 +70,13 @@ func (o Options) suites() []uint16 {
 		return []uint16{CCM8, GCM}
 	}
 	return []uint16{CCM8}
+}
+
+func (o Options) pendingPerSource() int {
+	if o.MaxPendingPerSource > 0 {
+		return o.MaxPendingPerSource
+	}
+	return defaultPendingPerSource
 }
 
 func (o Options) timeout() time.Duration {
@@ -145,8 +160,15 @@ func NewHTTPClient(device tls.Certificate, roots *x509.CertPool, o Options) *htt
 // clientCAs is required.
 //
 // The listener holds at most 1024 connections before Accept returns them,
-// in their handshake or handshaken and waiting for Accept: a connection
-// over that is closed as soon as it is accepted, and logged. The Logger is
+// in their handshake or handshaken and waiting for Accept, and at most
+// Options.MaxPendingPerSource (64) of them from one source, so that it
+// takes 16 sources to hold every place: an IPv4 address, or the /64 prefix of an IPv6
+// address, since one IPv6 host commonly has a whole /64 (an IPv4 address
+// mapped into IPv6 is the IPv4 address). A connection over either bound is
+// closed as soon as it is accepted, and logged. A connection holds its
+// place in its handshake for Options.HandshakeTimeout at most: the
+// handshake runs no code of the application, and the timeout closes the
+// connection. The Logger is
 // called on a goroutine of its own, in order, after the connection is
 // closed: a Logger that does not keep up loses entries (at most 64 wait,
 // and the number lost is logged), one that panics loses its entry, and
@@ -161,12 +183,15 @@ func NewListener(inner net.Listener, server tls.Certificate, clientCAs *x509.Cer
 	if o.HandshakeTimeout < 0 {
 		return nil, fmt.Errorf("%w: tlsccm: a negative handshake timeout %v", ieee20305.ErrConfiguration, o.HandshakeTimeout)
 	}
+	if o.MaxPendingPerSource < 0 {
+		return nil, fmt.Errorf("%w: tlsccm: a negative MaxPendingPerSource %d", ieee20305.ErrConfiguration, o.MaxPendingPerSource)
+	}
 	tl := gotls.NewListener(inner, serverConfig(server, clientCAs, o))
 	var log ieee20305.Logger
 	if o.Logger != nil {
 		log = ieee20305.ComponentLogger(o.Logger, "tlsccm")
 	}
-	return newListener(tl, log, o.timeout()), nil
+	return newListener(tl, log, o.timeout(), o.pendingPerSource()), nil
 }
 
 type connKey struct{}

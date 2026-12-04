@@ -5,6 +5,7 @@ package tlsccm
 import (
 	"context"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,6 +23,42 @@ const defaultHandshakeTimeout = 10 * time.Second
 // connection over the bound is closed at once.
 var maxPending = 1024
 
+// defaultPendingPerSource bounds the places of maxPending the connections
+// of one source (sourceOf) hold when Options.MaxPendingPerSource is zero: a
+// sixteenth, so that it takes 16 sources to hold every place. A connection
+// over it is closed at once.
+const defaultPendingPerSource = 64
+
+// sourceOf is the source whose share the connections from a take: its IPv4
+// address, or the /64 prefix of its IPv6 address, since one IPv6 host
+// commonly has a whole /64. An IPv4 address mapped into IPv6 counts as the
+// IPv4 address. An address that is no IP address and port has no source:
+// its connections take only places of maxPending.
+func sourceOf(a net.Addr) (netip.Prefix, bool) {
+	var ap netip.AddrPort
+	switch a := a.(type) {
+	case nil:
+		return netip.Prefix{}, false
+	case *net.TCPAddr:
+		ap = a.AddrPort()
+	default:
+		var err error
+		if ap, err = netip.ParseAddrPort(a.String()); err != nil {
+			return netip.Prefix{}, false
+		}
+	}
+	ip := ap.Addr().Unmap().WithZone("")
+	if !ip.IsValid() {
+		return netip.Prefix{}, false
+	}
+	bits := 32
+	if ip.Is6() {
+		bits = 64
+	}
+	p, _ := ip.Prefix(bits) // cannot fail: bits is within the address
+	return p, true
+}
+
 // testHookReleased, when set by a test, is called each time a connection
 // releases its place among the pending ones.
 var testHookReleased func()
@@ -33,10 +70,15 @@ var testHookReleased func()
 // their failures.
 //
 // It holds at most maxPending connections before Accept returns them, each
-// on a goroutine of its own until then: a connection over the bound is
-// closed as it is accepted. The Logger is called on a goroutine of its own
-// (logLane), after the connection is closed and its place released, so
-// that a Logger that blocks or panics holds no connection and no place.
+// on a goroutine of its own until then, and at most share of them from one
+// source (sourceOf): a connection over either bound is closed as it is
+// accepted. A connection holds its place in its handshake for at most
+// timeout: the handshake runs no code of the application (the client's
+// certificate is verified by package security), and the end of its
+// context closes the connection, which ends any read or write of it. The
+// Logger is called on a goroutine of its own (logLane), after the
+// connection is closed and its place released, so that a Logger that
+// blocks or panics holds no connection and no place.
 //
 // A temporary Accept error goes to the caller, which net/http retries.
 // Close cancels the handshakes in flight, closes the connections Accept
@@ -54,8 +96,15 @@ type listener struct {
 	// pending has a place for each connection the listener holds before
 	// Accept returns it.
 	pending chan struct{}
-	// refused counts the connections closed at the bound.
-	refused atomic.Uint64
+	// share bounds the places the connections of one source hold;
+	// sources counts them, under sourceMu.
+	share    int
+	sourceMu sync.Mutex
+	sources  map[netip.Prefix]int
+	// refused counts the connections closed at the bound of pending,
+	// refusedSource those closed at the share of their source.
+	refused       atomic.Uint64
+	refusedSource atomic.Uint64
 
 	// stopped is closed when acceptLoop returns; acceptErr is set before.
 	stopped   chan struct{}
@@ -66,7 +115,7 @@ type listener struct {
 	wg     sync.WaitGroup
 }
 
-func newListener(inner net.Listener, log ieee20305.Logger, timeout time.Duration) *listener {
+func newListener(inner net.Listener, log ieee20305.Logger, timeout time.Duration, share int) *listener {
 	ctx, cancel := context.WithCancel(context.Background())
 	l := &listener{
 		Listener: inner,
@@ -74,6 +123,8 @@ func newListener(inner net.Listener, log ieee20305.Logger, timeout time.Duration
 		conns:    make(chan net.Conn),
 		errs:     make(chan error),
 		pending:  make(chan struct{}, maxPending),
+		share:    min(share, maxPending),
+		sources:  make(map[netip.Prefix]int),
 		stopped:  make(chan struct{}),
 		ctx:      ctx,
 		cancel:   cancel,
@@ -92,15 +143,9 @@ func (l *listener) acceptLoop() {
 	for {
 		c, err := l.Listener.Accept()
 		if err == nil {
-			select {
-			case l.pending <- struct{}{}:
+			if release, ok := l.reserve(c); ok {
 				l.wg.Add(1)
-				go l.handshake(c)
-			default:
-				l.refused.Add(1)
-				addr := c.RemoteAddr().String()
-				_ = c.Close()
-				l.log.warnf("refused a connection from %s: %d connections are in their handshake or waiting for Accept", addr, cap(l.pending))
+				go l.handshake(c, release)
 			}
 			continue
 		}
@@ -119,6 +164,63 @@ func (l *listener) acceptLoop() {
 	}
 }
 
+// reserve takes a place for c among the pending connections, and one of
+// the share of its source. When either is taken up it closes c, counts and
+// logs that, and reports false. release gives both back, once.
+func (l *listener) reserve(c net.Conn) (release func(), ok bool) {
+	select {
+	case l.pending <- struct{}{}:
+	default:
+		l.refuse(c, &l.refused, "%d connections are in their handshake or waiting for Accept", cap(l.pending))
+		return nil, false
+	}
+	src, hasSrc := sourceOf(c.RemoteAddr())
+	if hasSrc {
+		l.sourceMu.Lock()
+		n := l.sources[src]
+		if n < l.share {
+			l.sources[src] = n + 1
+		}
+		l.sourceMu.Unlock()
+		if n >= l.share {
+			<-l.pending
+			l.refuse(c, &l.refusedSource, "%d connections from %s are in their handshake or waiting for Accept", l.share, src)
+			return nil, false
+		}
+	}
+	released := false
+	return func() {
+		if released {
+			return
+		}
+		released = true
+		<-l.pending
+		if hasSrc {
+			l.unsource(src)
+		}
+		if testHookReleased != nil {
+			testHookReleased()
+		}
+	}, true
+}
+
+// refuse closes c, counts it in n and logs why.
+func (l *listener) refuse(c net.Conn, n *atomic.Uint64, why string, args ...any) {
+	n.Add(1)
+	addr := c.RemoteAddr().String()
+	_ = c.Close()
+	l.log.warnf("refused a connection from %s: "+why, append([]any{addr}, args...)...)
+}
+
+// unsource gives back a place of the share of src.
+func (l *listener) unsource(src netip.Prefix) {
+	l.sourceMu.Lock()
+	defer l.sourceMu.Unlock()
+	if l.sources[src]--; l.sources[src] == 0 {
+		delete(l.sources, src)
+	}
+}
+
 // temporary matches the errors the Serve loop of net/http retries, such as
 // EMFILE, with the same check it uses.
 func temporary(err error) bool {
@@ -126,18 +228,11 @@ func temporary(err error) bool {
 	return ok && te.Temporary()
 }
 
-func (l *listener) handshake(c net.Conn) {
+// handshake completes the handshake of c, which holds a place that release
+// gives back, and hands c to Accept. release is called on this goroutine
+// only.
+func (l *listener) handshake(c net.Conn, release func()) {
 	defer l.wg.Done()
-	released := false
-	release := func() {
-		if !released {
-			released = true
-			<-l.pending
-			if testHookReleased != nil {
-				testHookReleased()
-			}
-		}
-	}
 	defer release()
 	if gc, ok := c.(*gotls.Conn); ok {
 		ctx, cancel := context.WithTimeout(l.ctx, l.timeout)

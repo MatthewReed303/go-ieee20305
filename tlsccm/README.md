@@ -34,8 +34,16 @@ server that picks a curve other than P-256.
 Handshakes are bounded by `Options.HandshakeTimeout` (10 s), and their
 failures go to `Options.Logger` at Warn. The listener holds at most 1024
 connections before `Accept` returns them, in their handshake or waiting for
-`Accept`; a connection over that is closed as soon as it is accepted, and
-logged. The `Logger` is called on a goroutine of the listener's own, after
+`Accept`, and at most `Options.MaxPendingPerSource` (64) of them from one
+source, so that it takes 16 sources to hold every place. A source is an
+IPv4 address, or the /64 prefix of an IPv6 address (one IPv6 host commonly
+has a whole /64; an IPv4 address mapped into IPv6 counts as the IPv4
+address). Raise `MaxPendingPerSource` for clients behind one address (a
+NAT, a proxy) that open more connections at once. A connection
+over either bound is closed as soon as it is accepted, and logged. A
+connection holds its place in its handshake for `HandshakeTimeout` at most:
+the handshake runs no code of the application (certificates are verified by
+`security`), and the timeout closes the connection whatever the peer does. The `Logger` is called on a goroutine of the listener's own, after
 the connection is closed: no connection waits for it. When it does not keep
 up, an entry that finds 64 waiting is dropped, and the number dropped is
 logged after the next entry; an entry whose call panics is lost. `Close`
@@ -60,6 +68,12 @@ Every `crypto/tls` vulnerability Go publishes after Go 1.22.0 is reviewed in
 [internal/gotls/SECURITY.md](internal/gotls/SECURITY.md): whether the settings
 of tlsccm reach it, and the fix ported when they do. A weekly workflow opens
 an issue for one not yet reviewed.
+
+The module requires a tagged release of go-ieee20305 (`go.mod`, no
+`replace`), so its tests run against that release, not against the
+repository's working tree; a change to tlsccm that needs new library code
+lands after that library release. It is released on its own, as
+`tlsccm/vX.Y.Z`, with the notes in [RELEASE.md](RELEASE.md).
 
 The module needs Go 1.26.8 or later. See
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the licenses of the copies

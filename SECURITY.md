@@ -221,6 +221,9 @@ limit of zero in a configuration means the default.
 | `agent.Config.MaxEvents`: the events of a function set | 1000 (`schedule.DefaultMaxEvents`) | new events are left out, logged and counted in `Agent.EventStats`; none when negative |
 | `schedule.Options.QueueSize`: transitions that wait for a subscriber (an agent's handler) | 4 × `MaxEvents` | the queue keeps the latest transition of each event, then drops the oldest; counted in `Stats` |
 | Responses and readings an agent keeps to send again | 1000 each | the Response is dropped; the oldest readings are dropped |
+| Connections a `tlsccm` listener holds before `Accept` returns them (in their handshake, or waiting for `Accept`) | 1024 | closed as soon as accepted, and logged |
+| `tlsccm.Options.MaxPendingPerSource`: those of one source, an IPv4 address or the /64 prefix of an IPv6 address | 64 (it takes 16 sources to hold all 1024) | closed as soon as accepted, and logged |
+| A handshake of a `tlsccm` listener: `tlsccm.Options.HandshakeTimeout` | 10 s | the connection is closed and its place given back |
 | Instances, and hosts, in the cache of `discovery.Browse` | 1024 each | records of new ones are dropped until records expire |
 | Addresses of one host in that cache | 16 | further addresses are dropped |
 | The TTL of a record in that cache | 75 min | 75 min is used |
