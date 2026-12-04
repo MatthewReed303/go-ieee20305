@@ -23,7 +23,7 @@ import (
 
 	ieee20305 "github.com/otfabric/go-ieee20305"
 	"github.com/otfabric/go-ieee20305/internal/callback"
-	"github.com/otfabric/go-ieee20305/internal/goid"
+	"github.com/otfabric/go-ieee20305/internal/track"
 	"github.com/otfabric/go-ieee20305/security"
 )
 
@@ -118,16 +118,12 @@ type notifier struct {
 	slotTimeouts atomic.Uint64
 	ctx          context.Context
 	stop         context.CancelFunc
-	wg           sync.WaitGroup
 	// failed counts the attempts that code of the application ended by
 	// panicking or by runtime.Goexit on a worker.
 	failed atomic.Uint64
 
 	mu   sync.Mutex
 	subs map[string]*subscription // by href
-	// workers identifies the goroutines of work, which call the
-	// application (NotificationMetrics, a hook that reads the resource).
-	workers map[uint64]struct{}
 }
 
 // notificationAttemptTimeout bounds one attempt to deliver a notification,
@@ -172,7 +168,7 @@ type subscription struct {
 }
 
 func newNotifier(s *Server) *notifier {
-	n := &notifier{s: s, subs: map[string]*subscription{}, workers: map[uint64]struct{}{}, shares: map[string]*ownerShare{}}
+	n := &notifier{s: s, subs: map[string]*subscription{}, shares: map[string]*ownerShare{}}
 	if c := s.cfg.NotificationClient; c != nil {
 		// A copy that follows no redirect: a listener's 307 or 308 would
 		// otherwise send the POST, with the server's certificate, to a
@@ -196,24 +192,13 @@ func newNotifier(s *Server) *notifier {
 	return n
 }
 
-// close stops the workers, and waits for them when wait is set. It stops
-// under n.mu, so that schedule, which checks n.ctx under n.mu, starts no
-// worker after it.
-func (n *notifier) close(wait bool) {
+// close stops the workers: it ends their contexts. It stops under n.mu,
+// so that schedule, which checks n.ctx under n.mu, starts no worker after
+// it. Server.Close waits for the workers that run library code.
+func (n *notifier) close() {
 	n.mu.Lock()
 	n.stop()
 	n.mu.Unlock()
-	if wait {
-		n.wg.Wait()
-	}
-}
-
-// runsOn reports whether a worker is the goroutine id.
-func (n *notifier) runsOn(id uint64) bool {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	_, ok := n.workers[id]
-	return ok
 }
 
 // changed is told of a change of the node at href (n, when it is put), or
@@ -343,8 +328,8 @@ func (n *notifier) schedule(sub *subscription) {
 		return
 	}
 	sub.running = true
-	n.wg.Add(1)
-	go n.work(sub)
+	t := n.s.goroutines.Start()
+	go n.work(sub, t)
 }
 
 // work sends the notifications of sub until it has none to send. Code of
@@ -352,8 +337,12 @@ func (n *notifier) schedule(sub *subscription) {
 // NotificationRetry, NotificationURIAllowed, the Authorizer, the
 // NotificationClient and its Transport) that panics or ends the goroutine
 // (runtime.Goexit) ends that attempt only: see abandon.
-func (n *notifier) work(sub *subscription) {
-	defer n.wg.Done()
+//
+// From the time work takes a notification to send until it looks for the
+// next one, it counts as running application code (t.Enter): Close does
+// not wait for it then, and abandons it.
+func (n *notifier) work(sub *subscription, t *track.Goroutine) {
+	defer t.End()
 	returned := false
 	var (
 		kind  string
@@ -361,20 +350,12 @@ func (n *notifier) work(sub *subscription) {
 	)
 	defer func() {
 		if !returned {
+			t.Enter()
 			n.abandon(sub, kind, start, recover())
 		}
 	}()
-	if id := goid.ID(); id != 0 {
-		n.mu.Lock()
-		n.workers[id] = struct{}{}
-		n.mu.Unlock()
-		defer func() {
-			n.mu.Lock()
-			delete(n.workers, id)
-			n.mu.Unlock()
-		}()
-	}
 	for {
+		t.Leave()
 		n.mu.Lock()
 		status := sub.status
 		kind = sub.kind
@@ -386,6 +367,7 @@ func (n *notifier) work(sub *subscription) {
 		}
 		sub.dirty = false
 		n.mu.Unlock()
+		t.Enter()
 		start = time.Now()
 		err := n.deliver(sub, status)
 		took := time.Since(start)
@@ -603,7 +585,7 @@ func (n *notifier) principal(lfdi string) Principal {
 // only when the subscription was posted: a persistent store may hold
 // subscriptions an earlier configuration accepted.
 func (n *notifier) post(ctx context.Context, owner, uri string, body []byte) error {
-	u, err := n.s.notificationURL(uri)
+	u, err := n.s.notificationURL(ctx, uri)
 	if err != nil {
 		return err
 	}
@@ -644,7 +626,8 @@ func (n *notifier) shareKey(owner string) string { return n.s.budgetOf(owner) }
 // slots at once, so that the deliveries of one device, or of the devices
 // of one aggregator, never take every slot of the server. It waits for
 // both for at most n.slotWait, and fails with errNoSlot after that, or
-// with the error of ctx when ctx ends first.
+// with the error of ctx when ctx ends first, or with that of the
+// notifier's context once the server is closed.
 func (n *notifier) acquire(ctx context.Context, owner string) (release func(), err error) {
 	n.sharesMu.Lock()
 	o := n.shares[owner]
@@ -685,11 +668,18 @@ func (n *notifier) acquire(ctx context.Context, owner string) (release func(), e
 		n.slotTimeouts.Add(1)
 		return nil, errNoSlot
 	}
-	return func() {
+	release = func() {
 		<-n.sem
 		<-o.sem
 		leave()
-	}, nil
+	}
+	// Close ends the notifier's context before those of the deliveries: a
+	// slot that a delivery gave back as Close ended it starts no other.
+	if err := n.ctx.Err(); err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
 }
 
 // loadSubscriptions indexes the subscriptions of the store, after a
@@ -724,7 +714,7 @@ func (s *Server) checkSubscription(ctx context.Context, r *Request) error {
 	if sub.Encoding != 0 {
 		return bad(ReasonUnsupported, "encoding %d: the server sends XML (0)", sub.Encoding)
 	}
-	if _, err := s.notificationURL(sub.NotificationURI); err != nil {
+	if _, err := s.notificationURL(ctx, sub.NotificationURI); err != nil {
 		if errors.Is(err, ieee20305.ErrForbidden) {
 			return &HTTPError{Status: http.StatusForbidden, Err: err}
 		}
@@ -742,19 +732,23 @@ func (s *Server) checkSubscription(ctx context.Context, r *Request) error {
 
 // notificationURL parses a notificationURI and checks it: an https URL
 // with a host (ieee20305.ErrBadRequest otherwise) that
-// NotificationURIAllowed allows (ieee20305.ErrForbidden otherwise; one
-// that panics refuses).
-func (s *Server) notificationURL(uri string) (*url.URL, error) {
+// NotificationURIAllowed, or NotificationURIAllowedContext with ctx,
+// allows (ieee20305.ErrForbidden otherwise; one that panics refuses).
+func (s *Server) notificationURL(ctx context.Context, uri string) (*url.URL, error) {
 	u, err := url.Parse(uri)
 	if err != nil || u.Scheme != "https" || u.Host == "" {
 		return nil, fmt.Errorf("%w: notificationURI %q is no https URL", ieee20305.ErrBadRequest, uri)
 	}
-	allowed := s.cfg.NotificationURIAllowed
-	if allowed == nil {
+	name, allowed := "Config.NotificationURIAllowed", s.cfg.NotificationURIAllowed
+	switch {
+	case s.cfg.NotificationURIAllowedContext != nil:
+		name = "Config.NotificationURIAllowedContext"
+		allowed = func(u *url.URL) bool { return s.cfg.NotificationURIAllowedContext(ctx, u) }
+	case allowed == nil:
 		allowed = DefaultNotificationURIAllowed
 	}
 	ok := false
-	if failed := callback.Do(s.log, "Config.NotificationURIAllowed", func() { ok = allowed(u) }); failed != nil {
+	if failed := callback.Do(s.log, name, func() { ok = allowed(u) }); failed != nil {
 		ok = false
 	}
 	if !ok {

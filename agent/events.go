@@ -7,12 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"sync/atomic"
 	"time"
 
 	ieee20305 "github.com/otfabric/go-ieee20305"
 	"github.com/otfabric/go-ieee20305/internal/callback"
-	"github.com/otfabric/go-ieee20305/internal/goid"
+	"github.com/otfabric/go-ieee20305/internal/track"
 	"github.com/otfabric/go-ieee20305/schedule"
 )
 
@@ -218,10 +217,6 @@ var eventSets = [functionSets]eventSet{
 type eventLoop struct {
 	set   *eventSet
 	sched *schedule.Scheduler
-	done  chan struct{}
-	// gid identifies the goroutine of runLoop, which calls the handler:
-	// Close reads it to know that it was called from a handler.
-	gid atomic.Uint64
 	// best is the program of highest precedence, as of the last poll, and
 	// left counts the events of the polls the agent left out
 	// (Config.MaxEvents). Both are guarded by Agent.mu.
@@ -232,33 +227,21 @@ type eventLoop struct {
 func (a *Agent) newLoops(seed uint64) {
 	for i := range eventSets {
 		set := &eventSets[i]
-		l := &eventLoop{set: set, done: make(chan struct{})}
+		l := &eventLoop{set: set}
 		l.sched = schedule.New(schedule.Options{Clock: a.clock, Seed: seed, Randomize: true, Conflicts: set.conflicts,
 			MaxEvents: a.cfg.MaxEvents})
 		ch, _ := l.sched.Subscribe()
-		go a.runLoop(l, ch)
+		t := a.goroutines.Start()
+		go a.runLoop(l, ch, t)
 		a.loops[i] = l
 	}
 }
 
-// closeLoops ends the scheduling of the events and waits for the handlers
-// that are running, unless a handler called it: its goroutine is one of
-// those to wait for, and so may be another handler's that closes the agent
-// too. The loops then end as their handlers return.
+// closeLoops ends the scheduling of the events: each loop ends once it has
+// handled what it was handling (Close does not wait for that).
 func (a *Agent) closeLoops() {
-	self := goid.ID()
-	inHandler := false
 	for _, l := range a.loops {
 		l.sched.Close()
-		if self != 0 && l.gid.Load() == self {
-			inHandler = true
-		}
-	}
-	if inHandler {
-		return
-	}
-	for _, l := range a.loops {
-		<-l.done
 	}
 }
 
@@ -399,19 +382,24 @@ func hrefOf(v any) string {
 // (runtime.Goexit) is answered so as well, and runLoop goes on on a new
 // goroutine, so that the later transitions of the function set are
 // handled.
-func (a *Agent) runLoop(l *eventLoop, ch <-chan schedule.Transition) {
+//
+// While it handles a transition, runLoop counts as running application
+// code (t.Enter): Close does not wait for it then, and abandons it.
+func (a *Agent) runLoop(l *eventLoop, ch <-chan schedule.Transition, t *track.Goroutine) {
+	defer t.End()
 	ended := false
 	defer func() {
 		if ended {
-			close(l.done)
 			return
 		}
-		go a.runLoop(l, ch)
+		nt := a.goroutines.Start()
+		go a.runLoop(l, ch, nt)
 	}()
-	l.gid.Store(goid.ID())
 	handle := l.set.handler(&a.cfg)
-	for t := range ch {
-		a.handle(l, handle, t)
+	for tr := range ch {
+		t.Enter()
+		a.handle(l, handle, tr)
+		t.Leave()
 	}
 	ended = true
 }

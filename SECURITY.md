@@ -104,12 +104,17 @@ grants by failing.
 | `server.Config.NotificationURIAllowed` | delegated: replaces the default address policy | at the POST or PUT of a subscription, and before each notification | the request's goroutine, or the subscription's worker | false or a panic refuses (403, or the subscription is cancelled) and counts `Stats.RefusedNotificationURIs`; a Goexit on the worker delivers nothing, and the next change notifies again |
 | `server.Config.PeerCertificates` | delegated: replaces `r.TLS.PeerCertificates`; it must return only a chain that verified | first, for every request | the request's goroutine | an error answers 403; a panic or Goexit answers nothing |
 | `server.Config.Hooks` | delegated: a hook replaces the server's handling, and its built-in checks of writes | after the Authorizer | the request's goroutine; a `Get` hook also on the subscription's worker, for a notification | an error answers as [ERRORS.md](ERRORS.md#in-a-servers-hooks) says; a panic or Goexit answers nothing (net/http closes the connection); on the worker, a panic or Goexit ends that notification attempt, is logged and the next change notifies again |
-| `server.Config.FlowPolicy` | delegated: decides FlowReservationRequests | after the request is stored | the request's goroutine | an error answers like a hook's, and the request stays stored; a panic or Goexit answers nothing |
+| `server.Config.FlowPolicy` | delegated: decides FlowReservationRequests | after the request is stored | the request's goroutine | an error answers like a hook's, and the request stays stored; an answer after the request ended is not stored; a panic or Goexit answers nothing |
 | `client.NotificationConfig.Authorize`, `agent.Config.NotificationAuthorize` | supplemental: refuses on top of the listener's TLS verification | for every POST, before the body is read | the request's goroutine and connection | an error answers 403; nil after the request ended 503; a panic or Goexit closes the connection |
 | `agent.Config.OnDERControl` and the other event handlers | the device's own decision on a control of the server | at each transition (receipt, start, end, cancellation, supersession) | the function set's goroutine; its other transitions wait | an error, a panic or a Goexit posts no Response that the device started or completed the event; a `*agent.ResponseError` posts its status (an opt-out or a rejection); after a Goexit the agent goes on with the next transition |
 
-`Server.Close` does not wait for a decision in flight: one that allows
-after `Close` refuses with `ErrDecisionEnded`. `Config.OnAuthorization`
+`Server.Close` does not wait for a decision in flight, nor for other code
+of the application on the server's goroutines (`AbandonedCallbacks`
+counts them): a decision that allows after `Close` refuses with
+`ErrDecisionEnded`. The library admits every request its `http.Server`
+gives it: how many run, and so how many request-path callbacks run at
+once, is bounded by that server and its listener (`tlsccm` bounds the
+connections in their handshake). `Config.OnAuthorization`
 reports each decision of the Authorizer ([OBSERVABILITY.md](OBSERVABILITY.md#facts)).
 
 What each one is told of the peer, and how it was established:

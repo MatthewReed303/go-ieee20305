@@ -11,6 +11,7 @@ import (
 
 	ieee20305 "github.com/otfabric/go-ieee20305"
 	"github.com/otfabric/go-ieee20305/internal/clamp"
+	"github.com/otfabric/go-ieee20305/internal/track"
 )
 
 // Mirror creates the MirrorUsagePoint mup of the device in the server's
@@ -51,10 +52,16 @@ func (a *Agent) PostReadings(ctx context.Context, mup string, readings ...ieee20
 // mirror runs the metering of the agent: it creates its MirrorUsagePoint
 // and posts the readings of Config.Readings at the postRate, until ctx
 // ends.
-func (a *Agent) mirror(ctx context.Context) {
+//
+// Except while it sleeps between posts, the mirror counts as running
+// application code (t.Enter): Readings, the client's HTTP transport for the
+// MirrorUsagePoint and its readings, Metrics and the Logger. Run does not
+// wait for it then (see Agent.Close).
+func (a *Agent) mirror(ctx context.Context, t *track.Goroutine) {
 	if a.cfg.MirrorUsagePoint == nil || a.cfg.Readings == nil {
 		return
 	}
+	t.Enter()
 	attempt := 0
 	var href string
 	for href == "" {
@@ -66,7 +73,7 @@ func (a *Agent) mirror(ctx context.Context) {
 		delay := a.cfg.Backoff.Delay(attempt)
 		attempt++
 		a.log.Warnf("creating the MirrorUsagePoint failed; again in %v: %v", delay, err)
-		if sleep(ctx, delay) != nil {
+		if sleepTracked(ctx, t, delay) != nil {
 			return
 		}
 	}
@@ -115,10 +122,18 @@ func (a *Agent) mirror(ctx context.Context) {
 			pending = batch
 			a.log.Warnf("posting readings failed, %d kept for the next post: %v", len(pending), err)
 		}
-		if sleep(ctx, rate) != nil {
+		if sleepTracked(ctx, t, rate) != nil {
 			return
 		}
 	}
+}
+
+// sleepTracked sleeps as sleep does, counted as library code: Close waits
+// for it, and ctx, which Close ends, ends it.
+func sleepTracked(ctx context.Context, t *track.Goroutine, d time.Duration) error {
+	t.Leave()
+	defer t.Enter()
+	return sleep(ctx, d)
 }
 
 // maxPendingReadings bounds the readings the agent keeps to post again.

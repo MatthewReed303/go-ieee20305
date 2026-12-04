@@ -113,7 +113,7 @@ to interrupt), not for time.
 | L7 Late response | n/a | one request per HTTP exchange, no correlation of the library's own |
 | L8 Response after reconnect | n/a | no session state |
 | L9 Callback calls a public method | `agent` `TestHandlerCallsAgent`; `server` `TestHooksAndConfig` | |
-| L10 Callback calls Close | `agent` `TestCloseFromHandler` (a handler, a `Metrics` method, two handlers at once); `server` `TestServerCloseFromMetrics` (an event, a notification, both at once) | `TestCloseWaitsForHandler` and `TestServerCloseWaitsForMetrics`: a `Close` on another goroutine still waits |
+| L10 Callback calls Close | `agent` `TestCloseFromHandler` (a handler, a `Metrics` method, two handlers at once), `TestCloseFromAHandlerDoesNotWaitForIt`; `server` `TestServerCloseFromMetrics` (an event, a notification, both at once), `TestCloseFromApplicationCodeOfTheServer` | `TestCloseDoesNotWaitForHandler` and `TestServerCloseDoesNotWaitForMetrics`: a `Close` on another goroutine returns too, and counts the code it left (`AbandonedCallbacks`) |
 | L11 Slow callback | `agent` `TestSlowHandler`; `server` `TestHostileReceiverAtClose` and the notification retry tests | A handler that does not return holds back its function set only |
 | L12 Queue at capacity | `schedule` `TestQueueBound`, `TestQueueCompaction`, `TestQueueKeepsUp`; `agent` `TestSlowHandler`, `TestRespond` (Responses kept to send again); `server` `TestNotificationShareOfOwner`, `TestNotificationShareOfAnAggregator`, `TestNotificationEightOwnersFillTheWorkers`, `TestNotificationWorkersPerOwner`, `TestNotificationSlotWaitBounded`, `TestNotificationShareWaitEndsWithClose`, `TestNotificationShareReleased` (the notification slots: one owner's share, an aggregator's share with its devices, the bounded wait, `testing/synctest`); `tlsccm` `TestListenerPendingHandshakeBound` (connections over the bound), `TestListenerOneAddressLeavesPlacesForOthers`, `TestListenerOneSourceCappedAtItsShare`, `TestListenerSixteenSourcesFillThePlaces`, `TestListenerShareOfASource`, `TestListenerBoundBeforeShare`, `TestListenerShareOption` (the share of one source: an IPv4 address, an IPv6 /64), `TestListenerShareReleasedAtHandshakeTimeout`, `TestLogLaneDrops` | |
 | L13 Concurrent sessions | `server` `TestAccess`, `TestConcurrentRegistration`; `e2e` with several devices | |
@@ -131,8 +131,37 @@ goroutines (C10), `TestNotifierContainsApplicationPanics` covers a `Get`
 hook, the `Store`, the `Profile`'s codec, `NotificationRetry` and the
 `NotificationClient`'s `Transport` on a notifier worker,
 `TestNotifierGoexitDuringChange` a Goexit there with a change during the
-attempt, and `TestEventWriterContainsApplicationPanics` the `Store` and the
-`Profile` on the writer of event states.
+attempt, and `TestEventWriterContainsApplicationPanics` the `Store` on the writer of
+event states, and `TestEventObserverContainsApplicationCode`
+`EventMetrics` and the `Profile` on the goroutine that tells it.
+
+### Callback isolation (C1 to C12)
+
+Rows C1 to C12 of otfabric/engineering `standards/concurrency.md`
+(policy 1.8, CONC-R01 and CONC-R02) for the code of the application in
+[ARCHITECTURE.md](ARCHITECTURE.md#application-code). The `testing/synctest`
+tests hold the code on a gate, in a bubble that requires every goroutine
+to have ended when the test ends; those whose failure would block on a
+mutex run on real time, with bounded waits for the failure only.
+
+| Row | `server` | `agent` | `client` (`NotificationHandler`) |
+|---|---|---|---|
+| C1 A callback blocks | `TestCloseAbandonsHeldApplicationCode` (each of `NotificationClient`, `NotificationURIAllowed(Context)`, `NotificationRetry`, `NotificationMetrics`, a `Get` hook, the `Authorizer`, the `Store` and the `Logger` on a worker, the `Store` on the writer, `EventMetrics`); `TestABlockedEventMetricsHoldsNoStatusWrite`; `TestAuthorizer_BlockingHoldsItsRequest`; `TestNotificationShareOfOwner` | `TestCloseAbandonsAHeldHandler` (a handler, `Metrics.OnEvent`), `TestRunDoesNotWaitForHeldReadings`, `TestSlowHandler` | `TestNotificationWaitsForItsTurnWithinItsRequest` |
+| C2 Same-API reentrancy | `TestApplicationCodeMayCallTheServer` (a hook on a request and on a worker, `NotificationMetrics`, `EventMetrics` read and change the store through `Admin`) | `TestHandlerCallsAgent` | `TestHandleMayPostToItsOwnHandler` |
+| C3 Cross-API reentrancy | `TestApplicationCodeMayCallTheServer` (`Stats`, `AbandonedCallbacks`); the `Store` calling `Admin` is open (SEP-4) | `TestCloseFromHandler` | n/a: the handler has no other API |
+| C4 Close from a callback | `TestCloseFromApplicationCodeOfTheServer` (each callback of C1, directly and from a goroutine it waits for), `TestServerCloseFromMetrics` | `TestCloseFromAHandlerDoesNotWaitForIt`, `TestCloseFromHandler` | n/a: no Close |
+| C5 Every reservation occupied | `TestNotificationShareOfOwner`, `TestNotificationEightOwnersFillTheWorkers`, `TestNotificationSlotWaitBounded` | `TestSlowHandler` (a function set's bounded queue) | n/a: no reservation; each notification is its own request |
+| C6 Repeated timeouts | `TestNotificationSlotWaitBounded`; `TestHeldStatusWritesWaitOnePerEvent` (status writes wait as one per event) | `TestSlowHandler` | n/a: no executor |
+| C7 A late result | `TestAuthorizer_LateDecision`, `TestFlowPolicyAnswerAfterTheRequestEnded`, `TestAcquireAfterClose`, `TestCloseAbandonsHeldApplicationCode` (no change after `Close`) | `TestCloseAbandonsAHeldHandler` (no Response after `Close`) | `TestNotificationAuthorizeFailures` |
+| C8 An observer blocks or fails | `TestABlockedEventMetricsHoldsNoStatusWrite`, `TestOnResponsePanics`, `TestServerMetricsDoNotReturnNormally` | `TestMetricsDoNotReturnNormally` | `TestNotificationReports` |
+| C9 Uncertain persistence | open: SEP-4 (a `Store` call that times out is not yet treated as uncertain) | n/a: no store | n/a: no store |
+| C10 Panic or Goexit | `TestNotifierContainsApplicationPanics`, `TestNotifierGoexitDuringChange`, `TestEventWriterContainsApplicationPanics`, `TestEventWriterGoexit`, `TestEventObserverContainsApplicationCode`, `TestEventMetricsGoexit`, `TestNotificationURIAllowedFails`, `TestAuthorizer_PanicAndGoexit` | `TestHandlerDoesNotReturnNormally`, `TestRunLoopHandlerGoexit`, `TestReadingsDoNotReturnNormally` | `TestNotificationReports` |
+| C11 Shutdown while abandoned | `TestCloseAbandonsHeldApplicationCode` (`AbandonedCallbacks` 1, then 0), `TestServerCloseDoesNotWaitForMetrics`, `TestHostileReceiverAtClose`, `TestNotificationSlotWaitBounded`, `TestAcquireAfterClose`, `TestCloseWithSlowReceiversHeld` | `TestCloseAbandonsAHeldHandler`, `TestRunDoesNotWaitForHeldReadings`, `TestRunEndsTheMeteringWhileItSleeps`, `TestCloseDoesNotWaitForHandler` | n/a: no Close |
+| C12 Nothing configured | `TestServeHTTP_AllocationBudgetUnset` | n/a: the agent needs its handlers | `TestNotificationHandler_AllocationBudgetUnset` |
+
+`tlsccm` (C1, C5, C6 for its handshakes and its `Logger`):
+`TestListenerPendingHandshakeBound`, `TestLogLaneDrops` and the share
+tests of L12.
 
 ### Goroutine leaks
 

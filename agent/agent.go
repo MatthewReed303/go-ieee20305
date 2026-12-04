@@ -13,6 +13,7 @@ import (
 	ieee20305 "github.com/otfabric/go-ieee20305"
 	"github.com/otfabric/go-ieee20305/client"
 	"github.com/otfabric/go-ieee20305/internal/callback"
+	"github.com/otfabric/go-ieee20305/internal/track"
 	"github.com/otfabric/go-ieee20305/schedule"
 )
 
@@ -28,7 +29,9 @@ var ErrNotStarted = errors.New("agent: not started")
 // of the agent, one per function set, one transition at a time; Readings on
 // another goroutine of Run. The agent waits for each: the poll for those it
 // calls during a poll, the next transition and the Responses of a function
-// set for its handler. Those of a poll, and Readings, get the context of
+// set for its handler, the next post of readings for Readings. Close does
+// not wait for a handler or Readings, nor Run for Readings (see Close and
+// AbandonedCallbacks). Those of a poll, and Readings, get the context of
 // Start or of Run, which also ends when the agent is closed; a handler of
 // events gets one that ends when the agent is closed. They may call the
 // methods of the Agent, Close included (see Close). One that does not
@@ -179,6 +182,10 @@ type Agent struct {
 
 	notifyOnce    sync.Once
 	notifyHandler http.Handler
+
+	// goroutines are the agent's own: the event loops and Run's mirror
+	// (see Close).
+	goroutines track.Goroutines
 }
 
 // State is what an agent knows of the server.
@@ -243,18 +250,42 @@ func New(cfg Config) (*Agent, error) {
 }
 
 // Close stops the agent: a Run in progress returns an error that matches
-// ieee20305.ErrClosed, the scheduling of events stops, and Close waits for
-// the handlers of events that are running. Run closes the agent when it
-// returns.
+// ieee20305.ErrClosed, and the scheduling of events stops. Close ends the
+// context of the agent's work, and waits until none of the agent's
+// goroutines runs code of the library, which does not block once the agent
+// is closed. It does not wait for code of the application: a goroutine of
+// the agent that is in it when Close returns is abandoned, and counted by
+// AbandonedCallbacks until it ends. Run closes the agent when it returns.
 //
-// Close may be called more than once, and from several goroutines at once.
-// A handler of events, and a Metrics method the agent calls for an event or
-// a Response, may call it too: that Close does not wait for the handlers,
-// which end as they return, while a Close on another goroutine waits for
-// them.
+// What may still run after Close returns is that code only, and the
+// agent's code on the same goroutine until it ends: the handling of a
+// transition of an event (Metrics.OnEvent, the handler of its function set,
+// the Response, the Logger), and Run's metering (Readings, the client's
+// HTTP transport, the Logger). A handler that returns after Close has its
+// Response posted with the agent's context, which Close ended: none is
+// sent. A test, or a host that must know when no code of the agent runs any
+// more, polls AbandonedCallbacks after Close.
+//
+// Close may be called more than once, from several goroutines at once, and
+// from code of the application, which it does not wait for. Since v0.12.0
+// Close does not wait for handlers that are running; before, it waited for
+// them, and Run waited for Readings.
 func (a *Agent) Close() {
 	a.cancel()
 	a.closeLoops()
+	a.goroutines.WaitLibrary()
+}
+
+// AbandonedCallbacks returns, once Close has been called (or Run has
+// returned), the goroutines of the agent still running that Close did not
+// wait for: those that were in code of the application when it returned
+// (see Close). Each ends soon after that code returns. Zero before Close,
+// and once every such goroutine has ended. Since v0.12.0.
+func (a *Agent) AbandonedCallbacks() int {
+	if a.ctx.Err() == nil {
+		return 0
+	}
+	return a.goroutines.Live()
 }
 
 // errClosed is the error of the use of a closed agent.
@@ -484,13 +515,14 @@ func (a *Agent) run(ctx context.Context) error {
 	}
 	a.log.Infof("started as EndDevice %s", a.State().EndDevice.GetHref())
 	// The metering stops when Run returns, whatever the reason.
+	// Run's Close waits for the mirror while it runs library code.
 	mctx, stopMirror := context.WithCancel(ctx)
-	var wg sync.WaitGroup
-	defer wg.Wait()
 	defer stopMirror()
-	wg.Go(func() {
-		a.mirror(mctx)
-	})
+	mt := a.goroutines.Start()
+	go func() {
+		defer mt.End()
+		a.mirror(mctx, mt)
+	}()
 	defer a.unsubscribe()
 	wait, failures := a.pollRate(), 0
 	for {

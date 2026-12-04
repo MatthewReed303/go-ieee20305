@@ -819,7 +819,7 @@ func (m *goexitEvents) OnEventTransition(string, schedule.Status, schedule.Statu
 }
 
 // EventMetrics that ends its goroutine stops neither the write of that
-// event's status nor of the others.
+// event's status nor of the others, and is told of the next transition.
 func TestEventMetricsGoexit(t *testing.T) {
 	m := &goexitEvents{}
 	h := newHarness(t, server.Config{Metrics: m}, "dev")
@@ -851,9 +851,9 @@ func TestEventMetricsGoexit(t *testing.T) {
 			return err == nil && n.Value.(*ieee20305.DERControl).EventStatus.CurrentStatus == ieee20305.UInt8(schedule.Active)
 		})
 	}
-	if m.calls.Load() < 2 {
-		t.Errorf("EventMetrics called %d times", m.calls.Load())
-	}
+	// EventMetrics is told after the write, on a goroutine of its own,
+	// which goes on after the Goexit.
+	waitFor(t, func() bool { return m.calls.Load() >= 2 })
 }
 
 // A NotificationURIAllowed that panics on the notifier's goroutine

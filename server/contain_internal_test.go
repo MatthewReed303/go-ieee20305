@@ -3,8 +3,8 @@
 package server
 
 import (
+	"bytes"
 	"context"
-	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -20,7 +20,6 @@ import (
 	ieee20305 "github.com/otfabric/go-ieee20305"
 	"github.com/otfabric/go-ieee20305/internal/callback"
 	examples "github.com/otfabric/go-ieee20305/internal/examples/ieee20305"
-	"github.com/otfabric/go-ieee20305/internal/goid"
 	"github.com/otfabric/go-ieee20305/schedule"
 )
 
@@ -43,7 +42,7 @@ func (p *trip) arm(on func(id uint64) bool) {
 
 func (p *trip) check() {
 	on := p.on.Load()
-	if on != nil && (*on)(goid.ID()) && p.armed.CompareAndSwap(true, false) {
+	if on != nil && (*on)(0) && p.armed.CompareAndSwap(true, false) {
 		panic(errors.New("application code failed"))
 	}
 }
@@ -87,7 +86,7 @@ func (s *trippingStore) Put(ctx context.Context, n *Node) error {
 	if err := s.Store.Put(ctx, n); err != nil {
 		return err
 	}
-	if on := s.p.on.Load(); on != nil && (*on)(goid.ID()) && s.written != nil {
+	if on := s.p.on.Load(); on != nil && (*on)(0) && s.written != nil {
 		s.written <- n.Href
 	}
 	return nil
@@ -212,7 +211,7 @@ func TestNotifierContainsApplicationPanics(t *testing.T) {
 
 			// The failing attempt.
 			failing.Store(where == "retry")
-			p.arm(s.notifier.runsOn)
+			p.arm(onWorker)
 			change(1)
 			var ce *callback.Error
 			if err := receive(t, m.notified, "failed notification"); !errors.As(err, &ce) {
@@ -263,7 +262,7 @@ func TestNotifierGoexitDuringChange(t *testing.T) {
 		NotificationURIAllowed: func(*url.URL) bool { return true }}
 	var s *Server
 	cfg.Hooks = map[string]Hooks{"EndDevice": {Get: func(_ context.Context, r *Request) (any, error) {
-		if s.notifier.runsOn(goid.ID()) && calls.Add(1) == 1 {
+		if onWorker(0) && calls.Add(1) == 1 {
 			close(entered)
 			<-release
 			runtime.Goexit()
@@ -316,25 +315,18 @@ func TestNotifierGoexitDuringChange(t *testing.T) {
 }
 
 // C10: code of the application that panics on the event-status writer
-// (the Store, the Profile) is stopped there, logged and counted, and the
-// writer goes on with the next transition. A Store that panics leaves that
-// status unwritten; a Profile that panics before the write does not.
+// (the Store) is stopped there, logged and counted, and the writer goes on
+// with the next transition; that status is left unwritten. The Profile is
+// not called on the writer: EventMetrics is told of a transition, with the
+// element name of its event, after the write, on a goroutine of its own
+// (TestEventObserverContainsApplicationCode).
 func TestEventWriterContainsApplicationPanics(t *testing.T) {
-	for _, where := range []string{"store", "profile"} {
+	for _, where := range []string{"store"} {
 		t.Run(where, func(t *testing.T) {
 			p := &trip{}
 			st := &trippingStore{Store: NewMemStore(nil), p: p, written: make(chan string, 8)}
 			log := containLog{errs: make(chan string, 16)}
 			cfg := Config{Store: st, Logger: log, Metrics: NopMetrics{}}
-			if where == "profile" {
-				prof := StandardProfile()
-				name := prof.ElementName
-				prof.ElementName = func(v any) (xml.Name, bool) {
-					p.check()
-					return name(v)
-				}
-				cfg.Profile = prof
-			}
 			s, err := New(cfg)
 			if err != nil {
 				t.Fatal(err)
@@ -349,7 +341,7 @@ func TestEventWriterContainsApplicationPanics(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			p.arm(s.events.runsOn)
+			p.arm(onWriter)
 			event := func(mrid byte) string {
 				t.Helper()
 				c := examples.DERControl(0)
@@ -367,12 +359,6 @@ func TestEventWriterContainsApplicationPanics(t *testing.T) {
 			if entry := receive(t, log.errs, "Error entry"); !strings.Contains(entry, "the status write of event "+first+" did not return normally") {
 				t.Errorf("logged %q", entry)
 			}
-			if where == "profile" {
-				// The status was written all the same.
-				if href := receive(t, st.written, "status write"); href != first {
-					t.Errorf("wrote %s", href)
-				}
-			}
 			if n := s.events.failed.Load(); n != 1 {
 				t.Errorf("counted %d failures", n)
 			}
@@ -387,4 +373,16 @@ func TestEventWriterContainsApplicationPanics(t *testing.T) {
 			}
 		})
 	}
+}
+
+// onWorker and onWriter report whether the calling goroutine is a worker of
+// the notifier, or the writer of the status of events: whether its stack
+// holds their function. The id is not used.
+func onWorker(uint64) bool { return onStack("server.(*notifier).work") }
+
+func onWriter(uint64) bool { return onStack("server.(*events).run") }
+
+func onStack(fn string) bool {
+	buf := make([]byte, 1<<16)
+	return bytes.Contains(buf[:runtime.Stack(buf, false)], []byte(fn))
 }

@@ -6,6 +6,115 @@ ends it, is the release's notes. Before v1.0.0 a minor release may change the
 API. From v0.5.0 the nested module tlsccm is released on its own, with its
 notes in [tlsccm/RELEASE.md](tlsccm/RELEASE.md).
 
+## v0.12.0
+
+**Date:** 2026-12-04
+**Previous release:** v0.11.0
+
+### Summary
+
+`Server.Close` and `Agent.Close` no longer wait for code of the
+application, and count what they leave running (otfabric/engineering
+policy 1.8, CONC-R01 and CONC-R02). `EventMetrics` no longer holds the
+writing of the states of events. A `NotificationHandler` holds no lock
+while its `handle` function runs. A `FlowPolicy` answer that comes after
+its request ended is not stored. Four API additions; three behaviours
+change, under Breaking. This release does not claim policy 1.8
+compliance; the pin stays at 1.7.
+
+Findings of the policy 1.8 review (`audit/reviews/policy-1.8/go-ieee20305.md`
+in otfabric/engineering):
+
+- **Closed:**
+  - SEP-2: the event writer ran `EventMetrics` before each state write, so a blocked observer stopped every event becoming Active.
+  - SEP-3: `Server.Close`, `Agent.Close` and `Agent.Run` waited for code of the application without a bound.
+  - SEP-6: the client's `NotificationHandler` ran `handle` under a mutex of the subscription.
+  - SEP-8: a `FlowPolicy` answer was stored after its request ended; the admission bound of request-path callbacks is now documented.
+- **Mitigated:** none.
+- **Open:**
+  - SEP-4: the `Store` and the `Logger` still run under the registration lock and the locks of lists and nodes, and a `Store` call that times out is not treated as uncertain (C9).
+  - SEP-9: `discovery.Advertisement` still writes through the `PacketTransport` under its lock.
+
+### Breaking
+
+No API change is incompatible (gorelease against v0.11.0: compatible additions). Three behaviours change:
+
+- server: **`Server.Close` does not wait for code of the application.** Before, it waited for every goroutine of the server: the notifier's workers, and the goroutine that writes the states of events. Now `Close` ends their contexts, and waits until none of them runs code of the library.
+
+  What may still run after `Close` returns: a goroutine that was in code of the application when `Close` returned, until that code returns. That code is one of these:
+  - an attempt to deliver a notification: a `Get` hook, the `Store`, the `Profile`'s codec, the `Authorizer`, `NotificationRetry`, `NotificationURIAllowed`, the `NotificationClient` and its `Transport`, `NotificationMetrics`, or the `Logger`;
+  - the write of the state of an event: the `Store`, and the notifications it schedules;
+  - `EventMetrics.OnEventTransition`.
+
+  Nothing such a goroutine does then changes anything: a change of the store fails with `ErrClosed`, a delivery whose context ended is not retried, no further notification or write starts, and `EventMetrics` is told of nothing more.
+
+  How to detect them: `Server.AbandonedCallbacks` counts them after `Close`, and is 0 once all have ended.
+
+  Code of the application may call `Close` from any goroutine, a goroutine it waits for included.
+
+  Who notices: a host that relied on `Close` returning only after every callback had returned (to free what its callbacks use, say). It polls `AbandonedCallbacks` until it is 0.
+- agent: **`Agent.Close` does not wait for a handler of events, and `Run` does not wait for `Readings`.** Before, `Close` on another goroutine waited for the handlers in progress, and `Run` for `Readings` before it returned.
+
+  What may still run after `Close` (or `Run`) returns: a goroutine that is handling a transition (`Metrics.OnEvent`, the handler, its Response, the `Logger`), or Run's metering (`Readings`, the client's HTTP transport, the `Logger`), until that code returns. A handler that returns after `Close` has its Response posted with the agent's context, which `Close` ended: none is sent.
+
+  How to detect them: `Agent.AbandonedCallbacks`.
+
+  Who notices: a device that frees what its handlers or `Readings` use once `Close` or `Run` returns. It polls `AbandonedCallbacks` until it is 0.
+- server: **`EventMetrics.OnEventTransition` is told after the state is written, on a goroutine of its own.** Before, it was called before the write, on the goroutine that writes the states, and no state was written while it ran.
+
+  Now the transitions written wait for it, in order, in a queue of 256. Those beyond that queue are not told; `Stats.DroppedEventTransitions` counts them. The states are written all the same.
+
+  While the writer falls behind (a `Store` that is slow), the server keeps one transition per event still to be written, the latest. A transition that a later one of the same event replaces before it is written is neither written nor told: intermediate transitions may coalesce under a backlog. A `Profile.ElementName` that panics is now stopped where `EventMetrics` is called, and the state is written.
+
+  Who notices: an `EventMetrics` that counts every transition, or reads the store expecting the state not yet written. It reads `DroppedEventTransitions`, and finds the new state already written.
+
+ieee20305ctl and ieee20305-interop's own adapter set no `EventMetrics`, call `Close` at the end of the process and take no counts from it; neither needs a code change.
+
+### Added
+
+- server: `Server.AbandonedCallbacks`: after `Close`, the goroutines of the server still in code of the application.
+- server: `Config.NotificationURIAllowedContext`: `NotificationURIAllowed` with the context of the request, or of the attempt to deliver a notification, which `Close` ends. `New` refuses both together (`ErrConfiguration`).
+- server: `Stats.DroppedEventTransitions`.
+- agent: `Agent.AbandonedCallbacks`: after `Close`, or once `Run` returned, the goroutines of the agent still in code of the application.
+
+### Fixed
+
+- client: the `NotificationHandler` held a mutex of the subscription while `handle` ran, so every further notification of that subscription waited on it, past the end of its request; a `handle` that posted to its own handler never returned. Now a notification waits for its subscription's turn only as long as its request lasts, and is then answered 503 (`NotificationEnded`). The notifications of a subscription are still handled one at a time.
+- server: a `FlowPolicy` answer that came after its request's context ended was stored. It is now not stored, and the request ends with the context's error.
+- server: an attempt to deliver a notification that waited for a slot of the server could take the slot a delivery gave back as `Close` ended it, and post its notification while `Close` ran. It now fails with the context's error and posts nothing.
+
+### Documentation
+
+- ARCHITECTURE.md: new section "Application code", with each callback's goroutine, the locks held, what it may call, its context, and what happens when it does not return; abandoned execution across restarts (none).
+- TESTING.md: the C1 to C12 table for `server`, `agent` and the `NotificationHandler`, with n/a reasons and the open rows.
+- OBSERVABILITY.md: the callbacks table and Close.
+- SECURITY.md: Close, and the admission bound of request-path callbacks (the application's `http.Server`).
+- API.md, and the comments of `Server.Close`, `Agent.Close`, `Config` (both), `EventMetrics`, `NotificationHandler` and `NotificationEnded` (docs/api regenerated).
+
+### Tests
+
+Each test below fails on v0.11.0's code, by mutant or on its sources, as noted. The `testing/synctest` tests hold the code on a gate, and their bubble requires every goroutine to have ended once it is released.
+
+- `server/abandon_internal_test.go`:
+  - C1, C11: `TestCloseAbandonsHeldApplicationCode` holds each piece of application code in turn: `NotificationClient`, `NotificationURIAllowed`, `NotificationURIAllowedContext`, `NotificationRetry`, `NotificationMetrics`, a `Get` hook, the `Authorizer`, the `Store` and the `Logger` on a worker, the `Store` on the writer, and `EventMetrics`. In each case `Close` returns, `AbandonedCallbacks` is 1 and then 0 once released, and a change after `Close` fails with `ErrClosed`. With `Close` waiting for every goroutine (a mutant of `internal/track`), all 11 fail ("Close waits for X, which is held").
+  - C4: `TestCloseFromApplicationCodeOfTheServer`: each piece of code calls `Close`, directly and from a goroutine it waits for. Under the same mutant they do not return.
+  - C2, C3: `TestApplicationCodeMayCallTheServer`.
+- `server/events_observer_internal_test.go`:
+  - C1, C8: `TestABlockedEventMetricsHoldsNoStatusWrite`. With `EventMetrics` held, 296 further events become Active, 40 transitions are dropped and counted, and none is told after `Close`. With `EventMetrics` called before the write on the writer, as in v0.11.0, it fails ("the writer waits for it").
+  - C6: `TestHeldStatusWritesWaitOnePerEvent`.
+  - C10: `TestEventObserverContainsApplicationCode`, `TestEventWriterGoexit`; `TestEventWriterLogsAFailedWrite`, `TestEventWriterWithoutEventMetrics`.
+- `server/faults_internal_test.go`: C7: `TestFlowPolicyAnswerAfterTheRequestEnded`. On v0.11.0's `metering.go` the answer is stored.
+- `agent/abandon_test.go` (over an in-memory transport):
+  - C1, C11: `TestCloseAbandonsAHeldHandler` (a handler, `Metrics.OnEvent`; no Response after `Close`) and `TestRunDoesNotWaitForHeldReadings`.
+  - C4: `TestCloseFromAHandlerDoesNotWaitForIt`.
+  - Under the mutant above all of them fail.
+- `client/notify_turn_test.go`: C1: `TestNotificationWaitsForItsTurnWithinItsRequest`; C2: `TestHandleMayPostToItsOwnHandler`. Both block on v0.11.0's `client/notify.go`.
+- `internal/track`: `TestGoroutineCounts`, `TestWaitLibraryWaits`. `server`: `TestNotificationURIAllowedTwice`. `agent`: C11: `TestRunEndsTheMeteringWhileItSleeps`.
+- C7, C11: `TestAcquireAfterClose` (a slot taken after `Close` starts nothing). Without the check it fails ("acquire after Close = <nil>"); `TestNotificationSlotWaitBounded`, which failed 26 times in 600 runs on v0.11.0 under `-race` with coverage ("delivered 1"), passes 600 of 600. C5, C11: `TestCloseWithSlowReceiversHeld`: receivers that hold every slot and ignore the context of their requests get the timeout of one attempt as their deadline; `Close` returns at once, counts them, and the attempt that waited for a slot posts nothing. With `Close` waiting for every goroutine it does not return.
+- `TestCloseWaitsForHandler` and `TestServerCloseWaitsForMetrics` are replaced by `TestCloseDoesNotWaitForHandler` and `TestServerCloseDoesNotWaitForMetrics`. `TestEventWriterContainsApplicationPanics` covers the `Store` only: the `Profile` is no longer called on the writer. `TestEventMetricsGoexit`, `TestServerMetricsDoNotReturnNormally` and the e2e `observe` test wait for `EventMetrics`, which is now told after the write.
+
+---
+
 ## v0.11.0
 
 **Date:** 2026-12-04

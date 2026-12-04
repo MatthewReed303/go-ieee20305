@@ -79,8 +79,9 @@ const (
 	NotificationDuplicate
 	// NotificationRefused: Authorize refused it (403).
 	NotificationRefused
-	// NotificationEnded: Authorize allowed it after the request ended
-	// (503): not passed on.
+	// NotificationEnded: Authorize allowed it after the request ended, or
+	// the request ended while it waited for another notification of its
+	// subscription to be handled (503): not passed on.
 	NotificationEnded
 	// NotificationMethodNotAllowed: not a POST (405).
 	NotificationMethodNotAllowed
@@ -148,7 +149,11 @@ type NotificationReport struct {
 // The server may send a notification more than once; the handler passes on
 // a notification only when its content differs from the previous one of the
 // same subscription. The notifications of a subscription are handled one at
-// a time. It is safe for concurrent use.
+// a time: a notification that comes while handle runs for another of the
+// same subscription waits for its turn for as long as its request lasts,
+// and is answered 503 (NotificationEnded) when its request ends first. The
+// handler holds none of its locks while handle runs, so handle may post a
+// notification to the handler itself. It is safe for concurrent use.
 type NotificationHandler struct {
 	handle func(ctx context.Context, n *ieee20305.Notification) error
 	cfg    NotificationConfig
@@ -160,7 +165,9 @@ type NotificationHandler struct {
 
 // notified is what the handler remembers of a subscription.
 type notified struct {
-	mu    sync.Mutex // held while the subscription's notification is handled
+	// turn has a token while a notification of the subscription is
+	// handled; sum and seen are its holder's.
+	turn  chan struct{}
 	sum   [sha256.Size]byte
 	seen  bool
 	used  uint64 // the tick of the last use, for eviction
@@ -252,8 +259,13 @@ func (h *NotificationHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	sum := sha256.Sum256(contentOf(n, data))
 	sub := h.acquire(n.SubscriptionURI)
 	defer h.release(sub)
-	sub.mu.Lock()
-	defer sub.mu.Unlock()
+	select {
+	case sub.turn <- struct{}{}:
+	case <-r.Context().Done():
+		answer(http.StatusServiceUnavailable, NotificationEnded, r.Context().Err(), "")
+		return
+	}
+	defer func() { <-sub.turn }()
 	outcome := NotificationDuplicate
 	if !sub.seen || sub.sum != sum {
 		if err := h.handle(r.Context(), n); err != nil {
@@ -281,7 +293,7 @@ func (h *NotificationHandler) acquire(uri string) *notified {
 	h.tick++
 	sub := h.subs[uri]
 	if sub == nil {
-		sub = &notified{}
+		sub = &notified{turn: make(chan struct{}, 1)}
 		h.subs[uri] = sub
 		if len(h.subs) > h.cfg.MaxSubscriptions {
 			var oldest string

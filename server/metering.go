@@ -428,6 +428,11 @@ func (s *Server) createFlowReservation(ctx context.Context, r *Request) (string,
 	if err != nil || resp == nil {
 		return href, err
 	}
+	// An answer that comes after the request ended is not stored: the
+	// client that asked is gone, and so may be the server.
+	if err := ctx.Err(); err != nil {
+		return href, err
+	}
 	responses, err := s.store.Get(ctx, path.Join(path.Dir(r.Node.Href), s.partPath("FlowReservationResponseList")))
 	if err != nil {
 		return "", err

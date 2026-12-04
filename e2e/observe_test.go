@@ -144,9 +144,8 @@ func TestObservability(t *testing.T) {
 	if c.get("server.DeviceCapability.200") == 0 || c.get("server.ResponseList.201") != 2 {
 		t.Errorf("server counts %v", c.n)
 	}
-	if c.get("server.event.DERControl.Active") != 1 {
-		t.Errorf("server event transitions %v", c.n)
-	}
+	// EventMetrics is told after the write, on a goroutine of its own.
+	eventually(t, "the server's event transition", func() bool { return c.get("server.event.DERControl.Active") == 1 })
 	eventually(t, "a poll", func() bool { return c.get("agent.poll") > 0 })
 	if c.get("agent.event.DER.Active") != 1 ||
 		c.get(fmt.Sprintf("agent.response.%d.true", schedule.ResponseReceived)) != 1 {

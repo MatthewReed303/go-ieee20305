@@ -42,9 +42,16 @@ type NotificationMetrics interface {
 // EventMetrics is a Metrics that is also told of the transitions of the
 // events of the server (DERControls, EndDeviceControls, ...) that change
 // their EventStatus: the document element of the event, and its states.
-// OnEventTransition is called on the one goroutine that writes the states
-// of the events, before the state is written, under the rules of Metrics:
-// while it runs, no other state is written.
+// OnEventTransition is called after the state is written, in order, on a
+// goroutine of the server that does nothing else, under the rules of
+// Metrics: while it runs, the states of the events go on being written,
+// and the next transitions wait in a queue of 256; those beyond it are not
+// told, and are counted (Stats.DroppedEventTransitions). While the writer
+// falls behind, a transition of an event that another of it replaces
+// before it is written is neither written nor told. After Server.Close it
+// is told of none. Before v0.12.0 it was called before the state was
+// written, on the goroutine that writes them, and no state was written
+// while it ran.
 type EventMetrics interface {
 	Metrics
 	OnEventTransition(element string, from, to schedule.Status)

@@ -393,8 +393,15 @@ type Config struct {
 	// asked when a subscription is posted or put, on the request's
 	// goroutine, and before each attempt to deliver a notification, on the
 	// goroutine of the subscription. One that panics refuses, and is
-	// logged; a refusal is counted (Stats.RefusedNotificationURIs).
+	// logged; a refusal is counted (Stats.RefusedNotificationURIs). Close
+	// does not wait for it on the goroutine of a subscription (see
+	// Server.Close).
 	NotificationURIAllowed func(u *url.URL) bool
+	// NotificationURIAllowedContext is NotificationURIAllowed with the
+	// context of the request, or of the attempt to deliver a notification,
+	// which Close ends. Set one of the two: New refuses both. Since
+	// v0.12.0.
+	NotificationURIAllowedContext func(ctx context.Context, u *url.URL) bool
 	// NotificationWorkers bounds the notifications sent at once: 16 when
 	// zero. The subscriptions of one owner have at most
 	// NotificationWorkersPerOwner of them at once. An owner is the
@@ -579,7 +586,7 @@ type EventMetrics interface {
 }
 ```
 
-EventMetrics is a Metrics that is also told of the transitions of the events of the server (DERControls, EndDeviceControls, ...) that change their EventStatus: the document element of the event, and its states. OnEventTransition is called on the one goroutine that writes the states of the events, before the state is written, under the rules of Metrics: while it runs, no other state is written.
+EventMetrics is a Metrics that is also told of the transitions of the events of the server (DERControls, EndDeviceControls, ...) that change their EventStatus: the document element of the event, and its states. OnEventTransition is called after the state is written, in order, on a goroutine of the server that does nothing else, under the rules of Metrics: while it runs, the states of the events go on being written, and the next transitions wait in a queue of 256; those beyond it are not told, and are counted (Stats.DroppedEventTransitions). While the writer falls behind, a transition of an event that another of it replaces before it is written is neither written nor told. After Server.Close it is told of none. Before v0.12.0 it was called before the state was written, on the goroutine that writes them, and no state was written while it ran.
 
 ### type FlowPolicy
 
@@ -1015,6 +1022,9 @@ type Server struct {
 
 	// requests numbers the requests (RequestReport.ID).
 
+	// goroutines are the server's own: the notifier's workers and the
+	// event writer's (see Close).
+
 }
 ```
 
@@ -1027,6 +1037,14 @@ func New(cfg Config) (*Server, error)
 ```
 
 New returns a Server for cfg.
+
+#### func (Server) AbandonedCallbacks
+
+```go
+func (s *Server) AbandonedCallbacks() int
+```
+
+AbandonedCallbacks returns, once Close has been called, the goroutines of the server still running that Close did not wait for: those that were in code of the application when it returned (see Close). Each ends soon after that code returns. Zero before Close, and once every such goroutine has ended. Since v0.12.0.
 
 #### func (Server) Admin
 
@@ -1042,9 +1060,19 @@ Admin returns the administration of the server.
 func (s *Server) Close() error
 ```
 
-Close stops what the server runs in the background, such as the delivery of notifications, and waits for it. The handler answers 503 after Close, which returns nil. A request in progress goes on: one whose Authorizer allows it after Close is refused (ErrDecisionEnded), and its changes of the store fail with ErrClosed; Close does not wait for requests (http.Server.Shutdown does).
+Close stops what the server runs in the background: the delivery of notifications and the writing of the status of events. It ends their contexts, and waits until none of the server's goroutines runs code of the library, which does not block once the server is closed. It does not wait for code of the application: a goroutine of the server that is in it when Close returns is abandoned, and counted by AbandonedCallbacks until it ends. Close returns nil. The handler answers 503 after Close.
 
-Close may be called more than once, and from several goroutines at once. Code of the application that the server calls on a goroutine of its own (a Metrics method for a notification or for the transition of an event, a hook that reads a resource for a notification) may call it too: that Close does not wait for the server's goroutines, which end as their work returns, while a Close on another goroutine waits for them.
+What may still run after Close returns is that application code only, and the server's code on the same goroutine until it ends:
+
+  - an attempt to deliver a notification: a hook that reads the resource, the Store, the Profile's codec, the Authorizer, NotificationRetry, NotificationURIAllowed(Context), the NotificationClient and its Transport, NotificationMetrics and the Logger;
+  - a write of the status of an event: the Store, and the notifications it schedules;
+  - EventMetrics.OnEventTransition, which is told of no transition after Close.
+
+None of it changes anything once it returns: changes of the store fail with ErrClosed, a delivery whose context ended is not retried, and no further notification or status write starts. A test, or a host that must know when no code of the server runs any more, polls AbandonedCallbacks after Close.
+
+A request in progress goes on: one whose Authorizer allows it after Close is refused (ErrDecisionEnded), and its changes of the store fail with ErrClosed; Close does not wait for requests (http.Server.Shutdown does).
+
+Close may be called more than once, from several goroutines at once, and from code of the application, which it does not wait for. Since v0.12.0 Close does not wait for code of the application; before, it waited for every goroutine of the server.
 
 #### func (Server) MetricsExtensions
 
@@ -1096,6 +1124,10 @@ type Stats struct {
 	// notification that found no slot within their wait: those of the
 	// subscription's owner, or all Config.NotificationWorkers, stayed busy.
 	NotificationSlotTimeouts uint64
+	// DroppedEventTransitions counts the transitions of events whose status
+	// the server wrote that EventMetrics was not told of: it had not taken
+	// the 256 before them yet. Since v0.12.0.
+	DroppedEventTransitions uint64
 }
 ```
 

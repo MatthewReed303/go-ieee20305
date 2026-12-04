@@ -463,7 +463,7 @@ type NotificationHandler struct {
 
 NotificationHandler is the http.Handler of the notifications a server posts to a device: serve it over TLS that verifies the server's certificate (security.ServerTLSConfig with the CAs of the server).
 
-The server may send a notification more than once; the handler passes on a notification only when its content differs from the previous one of the same subscription. The notifications of a subscription are handled one at a time. It is safe for concurrent use.
+The server may send a notification more than once; the handler passes on a notification only when its content differs from the previous one of the same subscription. The notifications of a subscription are handled one at a time: a notification that comes while handle runs for another of the same subscription waits for its turn for as long as its request lasts, and is answered 503 (NotificationEnded) when its request ends first. The handler holds none of its locks while handle runs, so handle may post a notification to the handler itself. It is safe for concurrent use.
 
 #### func NewNotificationHandler
 
@@ -499,8 +499,9 @@ const (
 	NotificationDuplicate
 	// NotificationRefused: Authorize refused it (403).
 	NotificationRefused
-	// NotificationEnded: Authorize allowed it after the request ended
-	// (503): not passed on.
+	// NotificationEnded: Authorize allowed it after the request ended, or
+	// the request ended while it waited for another notification of its
+	// subscription to be handled (503): not passed on.
 	NotificationEnded
 	// NotificationMethodNotAllowed: not a POST (405).
 	NotificationMethodNotAllowed

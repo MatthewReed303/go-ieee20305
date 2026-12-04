@@ -74,7 +74,7 @@ func TestMirror(t *testing.T) {
 	if err := a.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	a.mirror(ctx)
+	mirrorOnce(ctx, a)
 	if f.count("POST /mup") != 3 {
 		t.Errorf("MirrorUsagePoint posted %d times, want 3", f.count("POST /mup"))
 	}
@@ -121,13 +121,13 @@ func TestMirrorStops(t *testing.T) {
 		}
 		stop()
 	}()
-	a.mirror(creating)
+	mirrorOnce(creating, a)
 	if a.State().MirrorUsagePoint != "" {
 		t.Fatal("a MirrorUsagePoint without a Location")
 	}
 
 	f.location("POST /mup", "/mup/1")
-	a.mirror(ctx)
+	mirrorOnce(ctx, a)
 	if st := a.State(); st.MirrorUsagePoint != "/mup/1" || st.Posts != 0 {
 		t.Errorf("MirrorUsagePoint %q, %d posts", st.MirrorUsagePoint, st.Posts)
 	}
@@ -199,4 +199,12 @@ func TestFiles(t *testing.T) {
 	if len(got) != 4 || got[3] != "/file/3" {
 		t.Fatalf("files %v", got)
 	}
+}
+
+// mirrorOnce runs the mirror of a on the calling goroutine, counted as the
+// agent's.
+func mirrorOnce(ctx context.Context, a *Agent) {
+	t := a.goroutines.Start()
+	defer t.End()
+	a.mirror(ctx, t)
 }

@@ -210,7 +210,8 @@ The behaviour of a device on a client.
 func New(cfg Config) (*Agent, error)
 func (a *Agent) Run(ctx context.Context) error   // register, then poll until ctx ends, Close or a permanent error
 func (a *Agent) Start(ctx context.Context) error // only register: DeviceCapability, time, EndDevice, PIN, FSAs
-func (a *Agent) Close()                          // ends Run (ErrClosed); may be called twice, at once, and from a handler
+func (a *Agent) Close()                          // ends Run (ErrClosed); does not wait for application code; may be called twice, at once, and from a handler
+func (a *Agent) AbandonedCallbacks() int         // after Close: the agent's goroutines still in application code (a handler, Readings)
 ```
 
 ### Config
@@ -269,9 +270,10 @@ func New(cfg Config) (*Server, error)
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request)
 func (s *Server) Admin() *Admin
 func (s *Server) Store() Store
-func (s *Server) Stats() Stats  // RefusedResources, TrimmedResources, RefusedNotificationURIs, NotificationSlotTimeouts
+func (s *Server) Stats() Stats  // RefusedResources, TrimmedResources, RefusedNotificationURIs, NotificationSlotTimeouts, DroppedEventTransitions
 func (s *Server) MetricsExtensions() MetricsExtensions // the optional Metrics found: Notification, Event
-func (s *Server) Close() error  // nil; may be called twice, at once, and from a Metrics method
+func (s *Server) Close() error  // nil; does not wait for application code; may be called twice, at once, and from application code
+func (s *Server) AbandonedCallbacks() int // after Close: the server's goroutines still in application code
 ```
 
 ### Config
@@ -285,7 +287,7 @@ func (s *Server) Close() error  // nil; may be called twice, at once, and from a
 | `AssignedDevicesOnly` | Aggregators register only the devices assigned to them (`DeviceSpec.ManagedBy`), not devices the server was not given |
 | `PollRate`, `DefaultLimit`, `MaxLimit`, `MaxRequestBytes` | What the server tells and takes |
 | `EnableDiscouraged`, `Disable`, `ClientLists` | Methods beyond, or short of, the WADL's conformance |
-| `NotificationClient`, `NotificationURIAllowed`, `NotificationWorkers`, `NotificationRetry`, `NotificationCancelAfter` | Subscriptions: the client of the notifier (`NewNotificationClient`), the guard of the URIs devices choose (`DefaultNotificationURIAllowed`), and delivery |
+| `NotificationClient`, `NotificationURIAllowed` or `NotificationURIAllowedContext`, `NotificationWorkers`, `NotificationRetry`, `NotificationCancelAfter` | Subscriptions: the client of the notifier (`NewNotificationClient`), the guard of the URIs devices choose (`DefaultNotificationURIAllowed`; with a context that `Close` ends), and delivery |
 | `EventClock`, `EventRetention` | The clock of the event lifecycle, and how long ended events stay |
 | `OnResponse` | Each Response, once stored, before the answer |
 | `Authorizer` | `func(ctx, *AuthorizationRequest) error`: the application's own refusals, on top of the server's checks, before any effect; asked per request and per notification ([SECURITY.md](SECURITY.md#decision-points)) |

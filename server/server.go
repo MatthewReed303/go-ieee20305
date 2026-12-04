@@ -18,7 +18,7 @@ import (
 
 	ieee20305 "github.com/otfabric/go-ieee20305"
 	"github.com/otfabric/go-ieee20305/internal/callback"
-	"github.com/otfabric/go-ieee20305/internal/goid"
+	"github.com/otfabric/go-ieee20305/internal/track"
 	"github.com/otfabric/go-ieee20305/schedule"
 )
 
@@ -123,8 +123,15 @@ type Config struct {
 	// asked when a subscription is posted or put, on the request's
 	// goroutine, and before each attempt to deliver a notification, on the
 	// goroutine of the subscription. One that panics refuses, and is
-	// logged; a refusal is counted (Stats.RefusedNotificationURIs).
+	// logged; a refusal is counted (Stats.RefusedNotificationURIs). Close
+	// does not wait for it on the goroutine of a subscription (see
+	// Server.Close).
 	NotificationURIAllowed func(u *url.URL) bool
+	// NotificationURIAllowedContext is NotificationURIAllowed with the
+	// context of the request, or of the attempt to deliver a notification,
+	// which Close ends. Set one of the two: New refuses both. Since
+	// v0.12.0.
+	NotificationURIAllowedContext func(ctx context.Context, u *url.URL) bool
 	// NotificationWorkers bounds the notifications sent at once: 16 when
 	// zero. The subscriptions of one owner have at most
 	// NotificationWorkersPerOwner of them at once. An owner is the
@@ -289,6 +296,10 @@ type Server struct {
 
 	// requests numbers the requests (RequestReport.ID).
 	requests atomic.Uint64
+
+	// goroutines are the server's own: the notifier's workers and the
+	// event writer's (see Close).
+	goroutines track.Goroutines
 }
 
 // Stats are counters of a Server, from New on.
@@ -307,12 +318,17 @@ type Stats struct {
 	// notification that found no slot within their wait: those of the
 	// subscription's owner, or all Config.NotificationWorkers, stayed busy.
 	NotificationSlotTimeouts uint64
+	// DroppedEventTransitions counts the transitions of events whose status
+	// the server wrote that EventMetrics was not told of: it had not taken
+	// the 256 before them yet. Since v0.12.0.
+	DroppedEventTransitions uint64
 }
 
 // Stats returns the counters of s.
 func (s *Server) Stats() Stats {
 	return Stats{RefusedResources: s.refused.Load(), TrimmedResources: s.trimmed.Load(),
-		RefusedNotificationURIs: s.uriRefused.Load(), NotificationSlotTimeouts: s.notifier.slotTimeouts.Load()}
+		RefusedNotificationURIs: s.uriRefused.Load(), NotificationSlotTimeouts: s.notifier.slotTimeouts.Load(),
+		DroppedEventTransitions: s.events.dropped.Load()}
 }
 
 // deviceInfo is what the server knows of a device by its LFDI.
@@ -345,6 +361,9 @@ func New(cfg Config) (*Server, error) {
 	}
 	if cfg.NotificationWorkersPerOwner < 0 {
 		return nil, fmt.Errorf("%w: a negative Config.NotificationWorkersPerOwner %d", ieee20305.ErrConfiguration, cfg.NotificationWorkersPerOwner)
+	}
+	if cfg.NotificationURIAllowed != nil && cfg.NotificationURIAllowedContext != nil {
+		return nil, fmt.Errorf("%w: Config.NotificationURIAllowed and NotificationURIAllowedContext are both set", ieee20305.ErrConfiguration)
 	}
 	if cfg.OnAuthorization != nil && cfg.Authorizer == nil {
 		return nil, fmt.Errorf("%w: Config.OnAuthorization needs an Authorizer, whose decisions it receives", ieee20305.ErrConfiguration)
@@ -405,8 +424,7 @@ func New(cfg Config) (*Server, error) {
 	s.events = newEvents(s)
 	s.store = &watchStore{Store: s.store, s: s}
 	if err := s.bootstrap(context.Background()); err != nil {
-		s.events.close(true)
-		s.notifier.close(true)
+		s.closeBackground()
 		return nil, err
 	}
 	return s, nil
@@ -455,30 +473,67 @@ func (s *Server) bootstrap(ctx context.Context) error {
 	return s.notifier.loadSubscriptions(ctx)
 }
 
-// Close stops what the server runs in the background, such as the
-// delivery of notifications, and waits for it. The handler answers 503
-// after Close, which returns nil. A request in progress goes on: one
-// whose Authorizer allows it after Close is refused (ErrDecisionEnded),
-// and its changes of the store fail with ErrClosed; Close does not wait
-// for requests (http.Server.Shutdown does).
+// Close stops what the server runs in the background: the delivery of
+// notifications and the writing of the status of events. It ends their
+// contexts, and waits until none of the server's goroutines runs code of
+// the library, which does not block once the server is closed. It does not
+// wait for code of the application: a goroutine of the server that is in
+// it when Close returns is abandoned, and counted by AbandonedCallbacks
+// until it ends. Close returns nil. The handler answers 503 after Close.
 //
-// Close may be called more than once, and from several goroutines at once.
-// Code of the application that the server calls on a goroutine of its own
-// (a Metrics method for a notification or for the transition of an event,
-// a hook that reads a resource for a notification) may call it too: that
-// Close does not wait for the server's goroutines, which end as their work
-// returns, while a Close on another goroutine waits for them.
+// What may still run after Close returns is that application code only,
+// and the server's code on the same goroutine until it ends:
+//   - an attempt to deliver a notification: a hook that reads the
+//     resource, the Store, the Profile's codec, the Authorizer,
+//     NotificationRetry, NotificationURIAllowed(Context), the
+//     NotificationClient and its Transport, NotificationMetrics and the
+//     Logger;
+//   - a write of the status of an event: the Store, and the notifications
+//     it schedules;
+//   - EventMetrics.OnEventTransition, which is told of no transition after
+//     Close.
+//
+// None of it changes anything once it returns: changes of the store fail
+// with ErrClosed, a delivery whose context ended is not retried, and no
+// further notification or status write starts. A test, or a host that
+// must know when no code of the server runs any more, polls
+// AbandonedCallbacks after Close.
+//
+// A request in progress goes on: one whose Authorizer allows it after
+// Close is refused (ErrDecisionEnded), and its changes of the store fail
+// with ErrClosed; Close does not wait for requests (http.Server.Shutdown
+// does).
+//
+// Close may be called more than once, from several goroutines at once, and
+// from code of the application, which it does not wait for. Since v0.12.0
+// Close does not wait for code of the application; before, it waited for
+// every goroutine of the server.
 func (s *Server) Close() error {
 	s.mu.Lock()
 	s.closed = true
 	s.mu.Unlock()
-	// A goroutine Close would wait for does not wait: neither for itself,
-	// nor for another that may be closing the server too.
-	self := goid.ID()
-	wait := !s.events.runsOn(self) && !s.notifier.runsOn(self)
-	s.events.close(wait)
-	s.notifier.close(wait)
+	s.closeBackground()
 	return nil
+}
+
+// closeBackground stops the notifier and the events, and waits until no
+// goroutine of the server runs library code.
+func (s *Server) closeBackground() {
+	s.events.close()
+	s.notifier.close()
+	s.goroutines.WaitLibrary()
+}
+
+// AbandonedCallbacks returns, once Close has been called, the goroutines
+// of the server still running that Close did not wait for: those that were
+// in code of the application when it returned (see Close). Each ends soon
+// after that code returns. Zero before Close, and once every such goroutine
+// has ended. Since v0.12.0.
+func (s *Server) AbandonedCallbacks() int {
+	if !s.isClosed() {
+		return 0
+	}
+	return s.goroutines.Live()
 }
 
 func (s *Server) isClosed() bool {

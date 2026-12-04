@@ -17,7 +17,7 @@ import (
 
 	ieee20305 "github.com/otfabric/go-ieee20305"
 	"github.com/otfabric/go-ieee20305/internal/callback"
-	"github.com/otfabric/go-ieee20305/internal/goid"
+	"github.com/otfabric/go-ieee20305/internal/track"
 	"github.com/otfabric/go-ieee20305/schedule"
 	"github.com/otfabric/go-ieee20305/security"
 )
@@ -28,19 +28,45 @@ import (
 // leaves to clients) moves them from Scheduled to Active, and the server
 // writes the new currentStatus, which notifies the subscriptions. An event
 // keeps the status Active after its end: IEEE 2030.5-2018 has no Completed.
+//
+// Three goroutines of the server do it. drain reads the transitions of the
+// scheduler and keeps the latest of each event that is still to be written
+// (pending, at most one per event the scheduler keeps); run, the writer,
+// writes them in the order their events first became pending; observe
+// tells EventMetrics of each status written, through a queue of
+// eventObserverQueue transitions, so that the writer never waits for it.
 type events struct {
 	s     *Server
 	sched *schedule.Scheduler
-	done  chan struct{}
-	// gid identifies the goroutine of run, which calls EventMetrics.
-	gid atomic.Uint64
 	// failed counts the transitions whose handling code of the application
-	// (EventMetrics, the Profile, the Store) ended by panicking.
+	// (the Profile, the Store) ended by panicking.
 	failed atomic.Uint64
+
+	// pending are the transitions to write, the latest of each event, and
+	// order the events in the order they became pending; ended is set
+	// once the scheduler's channel closed. All under pmu; wake has a
+	// token when there is something new.
+	pmu     sync.Mutex
+	pending map[string]schedule.Transition
+	order   []string
+	ended   bool
+	wake    chan struct{}
+
+	// observed is the queue of the transitions written, for EventMetrics
+	// (nil without one); dropped counts those it had no room for.
+	// stopObserve ends observe.
+	observed    chan schedule.Transition
+	dropped     atomic.Uint64
+	stopObserve chan struct{}
+	stopOnce    sync.Once
 
 	mu        sync.Mutex
 	lastPrune time.Time
 }
+
+// eventObserverQueue bounds the transitions written that wait for
+// EventMetrics.
+const eventObserverQueue = 256
 
 // clockFunc is the schedule.Clock of a server: its Clock for the time, and
 // timers of the operating system for the delays.
@@ -57,57 +83,121 @@ func newEvents(s *Server) *events {
 	if clock == nil {
 		clock = clockFunc(func() time.Time { return s.clock() })
 	}
-	e := &events{s: s, done: make(chan struct{})}
+	e := &events{s: s, pending: map[string]schedule.Transition{}, wake: make(chan struct{}, 1), stopObserve: make(chan struct{})}
 	// The server keeps the events its store holds, however many, and
 	// supersedes none: they are resolved without comparing them, and each
-	// transition is written.
+	// transition is written. drain reads every transition at once: the
+	// scheduler's own queue stays short.
 	e.sched = schedule.New(schedule.Options{Clock: clock, NoConflicts: true, MaxEvents: -1})
 	ch, _ := e.sched.Subscribe()
-	go e.run(ch)
+	dt := s.goroutines.Start()
+	go e.drain(dt, ch)
+	wt := s.goroutines.Start()
+	go e.run(wt)
+	if _, ok := s.metrics.(EventMetrics); ok {
+		e.observed = make(chan schedule.Transition, eventObserverQueue)
+		ot := s.goroutines.Start()
+		go e.observe(ot)
+	}
 	return e
 }
 
-// close stops the scheduling of the events, and waits for run to end when
-// wait is set.
-func (e *events) close(wait bool) {
+// close stops the scheduling of the events, which ends drain and then the
+// writer, and stops observe.
+func (e *events) close() {
 	e.sched.Close()
-	if wait {
-		<-e.done
+	e.stopOnce.Do(func() { close(e.stopObserve) })
+}
+
+// signal wakes the writer.
+func (e *events) signal() {
+	select {
+	case e.wake <- struct{}{}:
+	default:
 	}
 }
 
-// runsOn reports whether run is the goroutine id.
-func (e *events) runsOn(id uint64) bool { return id != 0 && e.gid.Load() == id }
+// drain reads the transitions of the scheduler into pending until the
+// scheduler closes. It runs no code of the application. A transition the
+// writer does not write (Received, Completed) is left out; another
+// replaces the pending one of its event, which keeps its place.
+func (e *events) drain(t *track.Goroutine, ch <-chan schedule.Transition) {
+	defer t.End()
+	for tr := range ch {
+		if tr.Received() || tr.To == schedule.Completed {
+			continue
+		}
+		e.pmu.Lock()
+		if _, ok := e.pending[tr.Event.MRID]; !ok {
+			e.order = append(e.order, tr.Event.MRID)
+		}
+		e.pending[tr.Event.MRID] = tr
+		e.pmu.Unlock()
+		e.signal()
+	}
+	e.pmu.Lock()
+	e.ended = true
+	e.pmu.Unlock()
+	e.signal()
+}
 
-// run writes the status of the events as they change. When code of the
-// application it calls (EventMetrics, the Profile, the Store) ends the
-// goroutine (runtime.Goexit), the status of that transition is written as
-// it ends, and run goes on on a new goroutine. When that code panics, the
-// rest of the handling of that transition is skipped (see contain), and run
-// goes on with the next.
-func (e *events) run(ch <-chan schedule.Transition) {
+// next returns the next transition to write, waiting for one; false once
+// the scheduler closed.
+func (e *events) next() (schedule.Transition, bool) {
+	for {
+		e.pmu.Lock()
+		if len(e.order) > 0 {
+			mrid := e.order[0]
+			e.order[0] = ""
+			e.order = e.order[1:]
+			tr := e.pending[mrid]
+			delete(e.pending, mrid)
+			e.pmu.Unlock()
+			return tr, true
+		}
+		if e.ended {
+			e.pmu.Unlock()
+			return schedule.Transition{}, false
+		}
+		e.pmu.Unlock()
+		<-e.wake
+	}
+}
+
+// run writes the status of the events as they change. Each write runs
+// code of the application (the Store, and the notifications the change
+// schedules): run counts as in application code for it (t.Enter), so
+// that Close does not wait for it. When that code ends the goroutine
+// (runtime.Goexit), run goes on on a new goroutine; when it panics, the
+// rest of that write is skipped (see contain), and run goes on with the
+// next.
+func (e *events) run(t *track.Goroutine) {
+	defer t.End()
 	ended := false
 	defer func() {
 		if ended {
-			close(e.done)
 			return
 		}
 		e.s.log.Errorf("the writer of event statuses did not return normally (runtime.Goexit in code of the application): it goes on")
-		go e.run(ch)
+		nt := e.s.goroutines.Start()
+		go e.run(nt)
 	}()
-	e.gid.Store(goid.ID())
-	for t := range ch {
-		e.contain(t)
+	for {
+		tr, ok := e.next()
+		if !ok {
+			break
+		}
+		t.Enter()
+		e.contain(tr)
+		t.Leave()
 	}
 	ended = true
 }
 
-// contain applies the transition t, and stops there a panic of the code of
-// the application that apply calls: an EventMetrics that panics is
-// stopped where it is called, and the status is written; a Profile or Store
-// that panics leaves the status of that transition unwritten. The failure
-// is logged at Error level and counted, and the writer goes on with the
-// next transition.
+// contain writes the status the transition t sets, and stops there a panic
+// of the code of the application it calls (the Store): the status of that
+// transition is left unwritten. The failure is logged at Error level and
+// counted, and the writer goes on with the next transition.
 func (e *events) contain(t schedule.Transition) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -115,20 +205,8 @@ func (e *events) contain(t schedule.Transition) {
 			callback.Report(e.s.log, callback.Recovered("the status write of event "+t.Event.MRID, r))
 		}
 	}()
-	e.apply(t)
-}
-
-// apply reports the transition t to EventMetrics and writes the status it
-// sets, also when EventMetrics ends the goroutine.
-func (e *events) apply(t schedule.Transition) {
-	if t.Received() || t.To == schedule.Completed {
-		return
-	}
-	defer e.write(t)
-	if em, ok := e.s.metrics.(EventMetrics); ok {
-		name, _ := e.s.profile.ElementName(t.Event.Value)
-		e.transition(em, name.Local, t)
-	}
+	e.write(t)
+	e.observe1(t)
 }
 
 // write writes the status the transition t sets.
@@ -138,10 +216,61 @@ func (e *events) write(t schedule.Transition) {
 	}
 }
 
-// transition tells em of the transition t of an event of the element name.
-func (e *events) transition(em EventMetrics, name string, t schedule.Transition) {
+// observe1 queues the transition t, written, for EventMetrics; when the
+// queue is full it is dropped and counted (Stats.DroppedEventTransitions).
+func (e *events) observe1(t schedule.Transition) {
+	if e.observed == nil {
+		return
+	}
+	select {
+	case e.observed <- t:
+	default:
+		e.dropped.Add(1)
+	}
+}
+
+// observe tells EventMetrics of the transitions written, in order, until
+// the server closes; it reports none after that. A method that panics is
+// stopped there and logged; one that ends the goroutine (runtime.Goexit)
+// is logged, and observe goes on on a new goroutine.
+func (e *events) observe(t *track.Goroutine) {
+	defer t.End()
+	ended := false
+	defer func() {
+		if ended {
+			return
+		}
+		e.s.log.Errorf("EventMetrics.OnEventTransition did not return normally (runtime.Goexit): the transitions go on being reported")
+		nt := e.s.goroutines.Start()
+		go e.observe(nt)
+	}()
+	em := e.s.metrics.(EventMetrics)
+	for {
+		// A transition still queued when the server closes is not told,
+		// even when it and the close are both ready below.
+		select {
+		case <-e.stopObserve:
+			ended = true
+			return
+		default:
+		}
+		select {
+		case <-e.stopObserve:
+			ended = true
+			return
+		case tr := <-e.observed:
+			t.Enter()
+			e.transition(em, tr)
+			t.Leave()
+		}
+	}
+}
+
+// transition tells em of the transition t.
+func (e *events) transition(em EventMetrics, t schedule.Transition) {
 	defer callback.Rescue(e.s.log, "EventMetrics.OnEventTransition")
-	em.OnEventTransition(name, t.From, t.To)
+	name, _ := e.s.profile.ElementName(t.Event.Value)
+	em.OnEventTransition(name.Local, t.From, t.To)
 }
 
 // setStatus sets the currentStatus of the event at href, if it differs. A

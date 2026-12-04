@@ -123,7 +123,12 @@ events are never compared with each other. Its transitions write the EventStatus
 each event (Scheduled, Active, Cancelled), under the event's node lock so
 that an operator's PUT and a status change do not lose each other; a
 cancellation is never undone by a transition the scheduler queued before
-it. An ended event keeps the status Active: IEEE 2030.5-2018 has no
+it. Three goroutines do it: one reads every transition of the scheduler
+and keeps the latest of each event still to be written (at most one per
+event, in the order the events became pending); the writer writes them;
+a third tells `EventMetrics` of each status written, through a queue of
+256 that drops (and counts, `Stats.DroppedEventTransitions`) what it has
+no room for, so that the writer never waits for an observer. An ended event keeps the status Active: IEEE 2030.5-2018 has no
 Completed. Ended events are dropped from the scheduler after
 `EventRetention`; their nodes stay in the store.
 
@@ -176,11 +181,51 @@ An `agent.Agent` runs on a `client.Client`:
    FSAs, programs and controls, and a notification of one of its
    subscriptions wakes the poll loop; a notification does not shorten the
    backoff after a failure, and those of other subscriptions are ignored.
-7. `Close` ends `Run`, the scheduling and the handlers, and waits for
-   them, unless a handler called it: it knows its goroutines by their
-   identifiers (`internal/goid`). Handlers and `Metrics` are called
-   through `internal/callback`, which stops and logs one that does not
-   return normally.
+7. `Close` ends `Run` and the scheduling, and waits until none of the
+   agent's goroutines runs library code (`internal/track`); one that is
+   handling a transition, or in `Readings`, is abandoned and counted
+   (`AbandonedCallbacks`). Handlers and `Metrics` are called through
+   `internal/callback`, which stops and logs one that does not return
+   normally.
+
+## Application code
+
+Every place where the library runs code of the application (policy 1.8,
+CONC-R01 and CONC-R02, requirement 9). "Request" is the goroutine net/http
+serves the request on, whose `http.Server` bounds how many run (the
+library admits every request it is given); "worker" is the notifier's
+goroutine of one subscription, at most `NotificationWorkers` delivering
+at once, `NotificationWorkersPerOwner` of one owner; "writer" and
+"observer" are the event goroutines (Events, above); "loop" is the agent's
+goroutine of one function set; "mirror" is `Run`'s metering goroutine.
+None of them is a shared protocol path: a held callback holds its own
+request, subscription, event write or function set.
+
+| Code | Category | Goroutine | Locks held across it | May call | Context | When it does not return |
+|---|---|---|---|---|---|---|
+| `Authorizer` | authorization | request; worker for a notification | none | the server | the request's; the attempt's, which `Close` ends | its request waits; an allow after the context ended refuses (`ErrDecisionEnded`); `Close` abandons a worker in it |
+| `OnAuthorization`, `OnRequestDone`, `Metrics.OnRequest`/`OnResponse`, `Config.OnResponse`, `PeerCertificates` | observation, identity | request | none | the server | the request's | the request waits; a panic changes nothing |
+| `Hooks` (`Get`, `Create`, `Update`, `Delete`), `FlowPolicy` | data provider | request; `Get` also on a worker | none | the server, `Admin` | the request's, or the attempt's | its request waits; a `FlowPolicy` answer after the request ended is not stored; `Close` abandons a worker in a `Get` |
+| `Store` | persistence | request, worker, writer | the registration lock and the lock of a list or node (open: SEP-4) | not `Admin` while it holds them | the caller's; `context.Background` on the writer | holds what holds that lock; `Close` abandons a worker or the writer in it |
+| `Profile` (codec, `ElementName`) | data provider | request, worker, observer | none | — | — | as the code that calls it |
+| `NotificationRetry`, `NotificationURIAllowed(Context)`, `NotificationClient` and its `Transport` | policy, authorization, transport | worker; `NotificationURIAllowed(Context)` also on the request of a subscription | a slot of the owner's share and of the server's, for the `Transport` | the server | the attempt's (1 min at most), which `Close` ends | holds its subscription and its slots; `Close` abandons it, counted |
+| `NotificationMetrics` | observation | worker | none | the server, `Close` | — | holds its subscription; `Close` abandons it |
+| `EventMetrics.OnEventTransition` | observation | observer, after the status is written | none | the server, `Close` | — | holds no status write; transitions beyond 256 are dropped and counted; `Close` abandons it, and none is reported after `Close` |
+| `Logger`, `Clock`, `EventClock` | observation, clock | every goroutine above | as the code that logs (open: SEP-4); the clock under the scheduler's lock | — | — | as the code that calls it |
+| agent `OnDERControl` and the other event handlers, `Metrics.OnEvent` | notification | loop of the function set, one transition at a time | none | the agent, `Close` | the agent's, which `Close` ends | holds its function set (its queue is bounded and coalesces); `Close` abandons it, and its Response is not sent |
+| agent `OnAssignments`, `OnFile`, `OnDefaultDERControl`, `Metrics.OnPoll` | data provider, observation | `Run` | none | the agent | `Run`'s | `Run` waits |
+| agent `Readings` | data provider | mirror | none | the agent | `Run`'s | `Run` returns without it, counted (`AbandonedCallbacks`) |
+| client `RetryPolicy`, `Metrics`, `HTTPClient`, `Logger` | policy, observation, transport | the caller's | none (the client holds no lock) | the client | the call's | the call waits |
+| client `NotificationHandler` `handle`, `Authorize`, `OnNotification` | notification, authorization, observation | request | none; `handle` holds its subscription's turn, which another notification of it waits for within its request | the handler itself | the request's | the subscription's next notifications wait within their requests, then 503 |
+| `discovery` `PacketTransport` | transport | the advertisement's goroutines | the advertisement's lock across `WritePacket` (open: SEP-9) | — | — | holds the advertisement |
+| `tlsccm` `Logger`, inner `net.Listener` | observation, transport | the listener's log goroutine; accept | none | — | — | entries beyond the 64 waiting are dropped and their number logged; `Close` waits for a call 1 s at most |
+
+**Abandoned execution across restarts:** none. A closed `Server` or
+`Agent` does not start again; a new one has goroutines of its own.
+`AbandonedCallbacks` counts the goroutines a `Close` left in application
+code until each ends, and what they do after `Close` changes nothing: a
+change of the store fails with `ErrClosed`, a delivery whose context ended
+is not retried, and an agent Response is posted with a context that ended.
 
 ## Testing
 

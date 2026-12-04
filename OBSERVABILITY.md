@@ -161,13 +161,13 @@ each may do:
 |---|---|---|---|
 | `agent.Config.OnAssignments`, `OnFile`, `OnDefaultDERControl` | the goroutine of `Start` or `Run`, during a poll | the poll waits | yes: `Run` then returns `ErrClosed` |
 | `agent.Config.OnDERControl` and the other handlers of events | a goroutine of the agent per function set, one transition at a time | the transitions and Responses of that function set wait, within `MaxEvents`; the other function sets and the polls go on | yes: that `Close` does not wait for the handlers |
-| `agent.Config.Readings` | the metering goroutine of `Run` | the next post of readings waits | yes |
+| `agent.Config.Readings` | the metering goroutine of `Run` | the next post of readings waits; `Run` returns without waiting for it | yes |
 | `agent.Metrics` | `OnPoll`: the goroutine of `Run`. `OnEvent`, `OnResponse`: the goroutine of the handler | as for the handler | yes, as for the handler |
 | `server.Metrics.OnRequest`, `OnResponse` | the goroutine `net/http` serves the request on | the request waits | yes |
 | `server.Config.Authorizer`, `OnAuthorization`, `OnRequestDone`, `OnResponse`, `NotificationURIAllowed` | the goroutine `net/http` serves the request on; for a notification, the goroutine that delivers it | the request, or that subscription, waits | yes: an `Authorizer` that allows after it refuses (`ErrDecisionEnded`) |
-| `client.NotificationConfig.Authorize`, `OnNotification` | the goroutine `net/http` serves the notification on | the notification waits | n/a |
+| `client.NotificationConfig.Authorize`, `OnNotification`, the `handle` function | the goroutine `net/http` serves the notification on | the notification waits; while `handle` runs, the next notifications of its subscription wait for their turn within their requests (then 503), and no lock of the handler is held | n/a |
 | `server.NotificationMetrics` | the goroutine that delivers the notifications of the subscription | that subscription waits | yes: that `Close` does not wait for the deliveries |
-| `server.EventMetrics` | the one goroutine that writes the states of the events | no other state is written | yes: that `Close` does not wait for it |
+| `server.EventMetrics` | a goroutine of the server, after the state is written, in order | the next transitions wait in a queue of 256; beyond it they are dropped and counted (`Stats.DroppedEventTransitions`); the states are written all the same | yes: that `Close` does not wait for it |
 | `client.Metrics`, `client.AttemptMetrics` | the goroutine of the call of the client | the call waits | n/a |
 | `ieee20305.Logger` | any of them; for `tlsccm.NewListener`, a goroutine of the listener's own (see [tlsccm](tlsccm/README.md)) | what logs waits; a `tlsccm` listener waits for nothing: an entry that finds 64 waiting is dropped and counted | no |
 
@@ -192,15 +192,20 @@ reads the resource, the `Store`, the `Profile`'s codec,
 that attempt only: it is logged at Error level, reported to
 `NotificationMetrics.OnNotification` as a notification that failed, and
 the subscription stays, notified at its next change. On the goroutine
-that writes the states of the events, a `Store` or `Profile` that panics
-is logged at Error level and leaves the state of that transition
-unwritten, and the writer goes on with the next. Elsewhere, other code
+that writes the states of the events, a `Store` that panics is logged at
+Error level and leaves the state of that transition unwritten, and the
+writer goes on with the next. Elsewhere, other code
 the application gives the library (a `Store`, `Hooks`, a `FlowPolicy`, a
 `RetryPolicy`, a `Clock`, a `PacketTransport`) is not stopped: it must
 return.
 
-A `Close` on a goroutine that runs none of these callbacks waits for
-those in progress, as before.
+A `Close` does not wait for these callbacks, on any goroutine: it waits
+until none of the library's goroutines runs library code, and counts
+those it left in application code (`Server.AbandonedCallbacks`,
+`Agent.AbandonedCallbacks`) until each returns. What they do after `Close`
+changes nothing: a change of the store fails with `ErrClosed`, a delivery
+whose context ended is not retried, `EventMetrics` is told of no
+transition, and an agent's Response is posted with a context that ended.
 
 ## Retries
 

@@ -53,13 +53,20 @@ type fakeServer struct {
 // FileList.
 func newFake(t *testing.T) *fakeServer {
 	t.Helper()
+	f := newFakeDocs()
+	f.ts = httptest.NewTLSServer(http.HandlerFunc(f.serve))
+	t.Cleanup(f.ts.Close)
+	return f
+}
+
+// newFakeDocs is newFake without a network: an agent reaches it through
+// fakeTransport (newBubbleAgent), as in a testing/synctest bubble.
+func newFakeDocs() *fakeServer {
 	f := &fakeServer{
 		docs: map[string]string{}, fail: map[string]int{}, times: map[string]int{}, loc: map[string]string{},
 		reqs: map[string]int{}, bodies: map[string][]string{},
 		seen: make(chan string, 4096), hold: map[string]chan struct{}{},
 	}
-	f.ts = httptest.NewTLSServer(http.HandlerFunc(f.serve))
-	t.Cleanup(f.ts.Close)
 	f.set("/dcap", `<DeviceCapability `+ns+` href="/dcap" pollRate="60">
 		<TimeLink href="/tm"/>
 		<EndDeviceListLink href="/edev" all="1"/>

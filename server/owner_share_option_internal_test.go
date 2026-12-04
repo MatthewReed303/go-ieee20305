@@ -3,7 +3,9 @@
 package server
 
 import (
+	"context"
 	"errors"
+	"net/url"
 	"testing"
 
 	ieee20305 "github.com/otfabric/go-ieee20305"
@@ -24,5 +26,17 @@ func TestNotificationWorkersPerOwner(t *testing.T) {
 	}
 	if _, err := New(Config{NotificationWorkersPerOwner: -1}); !errors.Is(err, ieee20305.ErrConfiguration) {
 		t.Errorf("a negative NotificationWorkersPerOwner: %v", err)
+	}
+}
+
+// NotificationURIAllowed and NotificationURIAllowedContext are one
+// decision: New refuses both.
+func TestNotificationURIAllowedTwice(t *testing.T) {
+	_, err := New(Config{
+		NotificationURIAllowed:        func(*url.URL) bool { return true },
+		NotificationURIAllowedContext: func(context.Context, *url.URL) bool { return true },
+	})
+	if !errors.Is(err, ieee20305.ErrConfiguration) {
+		t.Errorf("New with both = %v, want ErrConfiguration", err)
 	}
 }

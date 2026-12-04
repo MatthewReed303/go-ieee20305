@@ -275,9 +275,10 @@ func (m *closingMetrics) OnEvent(FunctionSet, schedule.Transition) {
 	})
 }
 
-// TestCloseWaitsForHandler: a Close on another goroutine waits for a
-// handler in progress, and returns when it has returned.
-func TestCloseWaitsForHandler(t *testing.T) {
+// TestCloseDoesNotWaitForHandler: a Close on another goroutine returns
+// while a handler is in progress, and counts it (AbandonedCallbacks); the
+// handler's goroutine ends once it returns (leakcheck).
+func TestCloseDoesNotWaitForHandler(t *testing.T) {
 	leakcheck.Check(t)
 	f := newFake(t)
 	f.set("/derp/1/derc", derControls(derControl("B1", "")))
@@ -296,16 +297,11 @@ func TestCloseWaitsForHandler(t *testing.T) {
 		a.Close()
 		close(closed)
 	}()
-	if !leakcheck.WaitBlocked("agent.(*Agent).closeLoops(", within) {
-		t.Fatal("Close did not come to wait for the handler")
-	}
-	select {
-	case <-closed:
-		t.Fatal("Close returned while the handler ran")
-	default:
+	returned(t, closed, "Close, while the handler ran,")
+	if n := a.AbandonedCallbacks(); n != 1 {
+		t.Errorf("AbandonedCallbacks = %d while the handler runs after Close, want 1", n)
 	}
 	close(release)
-	returned(t, closed, "Close, after the handler returned,")
 }
 
 // entries is a Logger that keeps its Warn and Error entries.

@@ -429,3 +429,34 @@ func TestPlainStore(t *testing.T) {
 	}
 	f.arm(0)
 }
+
+// C7. A FlowPolicy that answers after the request's context ended: its
+// FlowReservationResponse is not stored.
+func TestFlowPolicyAnswerAfterTheRequestEnded(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	s, err := New(Config{FlowPolicy: func(context.Context, string, *ieee20305.FlowReservationRequest) (*ieee20305.FlowReservationResponse, error) {
+		cancel() // the request ends while the policy decides
+		return &ieee20305.FlowReservationResponse{}, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	if _, err := s.Admin().ProvisionDevice(context.Background(), DeviceSpec{LFDI: testLFDI}); err != nil {
+		t.Fatal(err)
+	}
+	list, err := s.store.Get(context.Background(), "/edev/1/frq")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.createFlowReservation(ctx, &Request{Principal: devicePrincipal(), Node: list, Doc: examples.FlowReservationRequest(0)}); !errors.Is(err, context.Canceled) {
+		t.Errorf("createFlowReservation = %v, want context.Canceled", err)
+	}
+	members, err := s.store.Members(context.Background(), "/edev/1/frp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(members) != 0 {
+		t.Errorf("%d FlowReservationResponses stored after the request ended, want none", len(members))
+	}
+}

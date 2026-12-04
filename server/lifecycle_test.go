@@ -215,9 +215,10 @@ func TestServerCloseFromMetrics(t *testing.T) {
 	})
 }
 
-// TestServerCloseWaitsForMetrics: a Close on another goroutine waits for a
-// Metrics method the server is in, and returns when it has returned.
-func TestServerCloseWaitsForMetrics(t *testing.T) {
+// TestServerCloseDoesNotWaitForMetrics: a Close on another goroutine
+// returns while a Metrics method the server is in runs, and counts it
+// (AbandonedCallbacks); its goroutine ends once it returns (leakcheck).
+func TestServerCloseDoesNotWaitForMetrics(t *testing.T) {
 	leakcheck.Check(t)
 	m := &hooks{}
 	h := newHarness(t, server.Config{Metrics: m}, "dev")
@@ -233,16 +234,11 @@ func TestServerCloseWaitsForMetrics(t *testing.T) {
 		_ = h.srv.Close()
 		close(closed)
 	}()
-	if !leakcheck.WaitBlocked("server.(*events).close(", within) {
-		t.Fatal("Close did not come to wait for the Metrics method")
-	}
-	select {
-	case <-closed:
-		t.Fatal("Close returned while the Metrics method ran")
-	default:
+	returned(t, closed, "Close, while the Metrics method ran,")
+	if n := h.srv.AbandonedCallbacks(); n != 1 {
+		t.Errorf("AbandonedCallbacks = %d while the Metrics method runs after Close, want 1", n)
 	}
 	close(release)
-	returned(t, closed, "Close, after the Metrics method returned,")
 }
 
 // entries is a Logger that keeps its Error entries.
@@ -397,7 +393,14 @@ func TestServerMetricsDoNotReturnNormally(t *testing.T) {
 			if status, _, data := h.do(t, "dev", http.MethodGet, "/tm", nil); status != http.StatusOK {
 				t.Fatalf("GET afterwards: %d %s", status, data)
 			}
-			// Close waits for the goroutines that call the Metrics.
+			// EventMetrics is told after the write, on a goroutine of its
+			// own, and Close does not wait for the Metrics: the report is
+			// awaited first.
+			waitFor(t, func() bool {
+				log.mu.Lock()
+				defer log.mu.Unlock()
+				return len(log.errors) > 0
+			})
 			_ = h.srv.Close()
 			log.reported(t, tt.name)
 		})

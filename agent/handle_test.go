@@ -76,16 +76,17 @@ func TestRunLoopHandlerGoexit(t *testing.T) {
 				return nil
 			}
 		}}
-	l := &eventLoop{set: set, done: make(chan struct{})}
+	l := &eventLoop{set: set}
 	ch := make(chan schedule.Transition, 2)
 	ch <- derTransition(schedule.Active)
 	ch <- derTransition(schedule.Active)
 	close(ch)
-	go a.runLoop(l, ch)
-	select {
-	case <-l.done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the loop did not end with its channel")
+	before := a.goroutines.Live()
+	go a.runLoop(l, ch, a.goroutines.Start())
+	for deadline := time.Now().Add(10 * time.Second); a.goroutines.Live() != before; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the loop did not end with its channel")
+		}
 	}
 	if n := calls.Load(); n != 2 {
 		t.Fatalf("the handler was called %d times, want 2: the transition after the Goexit too", n)

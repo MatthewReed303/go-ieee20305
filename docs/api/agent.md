@@ -53,6 +53,9 @@ type Agent struct {
 	// watched are the lists the last poll read, which the agent subscribes
 	// to; subs are its subscriptions, by subscribed href.
 
+	// goroutines are the agent's own: the event loops and Run's mirror
+	// (see Close).
+
 }
 ```
 
@@ -65,6 +68,14 @@ func New(cfg Config) (*Agent, error)
 ```
 
 New returns an Agent for cfg.
+
+#### func (Agent) AbandonedCallbacks
+
+```go
+func (a *Agent) AbandonedCallbacks() int
+```
+
+AbandonedCallbacks returns, once Close has been called (or Run has returned), the goroutines of the agent still running that Close did not wait for: those that were in code of the application when it returned (see Close). Each ends soon after that code returns. Zero before Close, and once every such goroutine has ended. Since v0.12.0.
 
 #### func (Agent) Active
 
@@ -88,9 +99,11 @@ ActiveDERControls returns the DERControls of IEEE 2030.5 active now, in order of
 func (a *Agent) Close()
 ```
 
-Close stops the agent: a Run in progress returns an error that matches ieee20305.ErrClosed, the scheduling of events stops, and Close waits for the handlers of events that are running. Run closes the agent when it returns.
+Close stops the agent: a Run in progress returns an error that matches ieee20305.ErrClosed, and the scheduling of events stops. Close ends the context of the agent's work, and waits until none of the agent's goroutines runs code of the library, which does not block once the agent is closed. It does not wait for code of the application: a goroutine of the agent that is in it when Close returns is abandoned, and counted by AbandonedCallbacks until it ends. Run closes the agent when it returns.
 
-Close may be called more than once, and from several goroutines at once. A handler of events, and a Metrics method the agent calls for an event or a Response, may call it too: that Close does not wait for the handlers, which end as they return, while a Close on another goroutine waits for them.
+What may still run after Close returns is that code only, and the agent's code on the same goroutine until it ends: the handling of a transition of an event (Metrics.OnEvent, the handler of its function set, the Response, the Logger), and Run's metering (Readings, the client's HTTP transport, the Logger). A handler that returns after Close has its Response posted with the agent's context, which Close ended: none is sent. A test, or a host that must know when no code of the agent runs any more, polls AbandonedCallbacks after Close.
+
+Close may be called more than once, from several goroutines at once, and from code of the application, which it does not wait for. Since v0.12.0 Close does not wait for handlers that are running; before, it waited for them, and Run waited for Readings.
 
 #### func (Agent) EventStats
 
@@ -313,7 +326,7 @@ type Config struct {
 
 Config configures an Agent.
 
-The functions of the application in it are called on these goroutines: OnAssignments, OnFile and OnDefaultDERControl on that of Start or Run, during a poll; the handler of the events of a function set on a goroutine of the agent, one per function set, one transition at a time; Readings on another goroutine of Run. The agent waits for each: the poll for those it calls during a poll, the next transition and the Responses of a function set for its handler. Those of a poll, and Readings, get the context of Start or of Run, which also ends when the agent is closed; a handler of events gets one that ends when the agent is closed. They may call the methods of the Agent, Close included (see Close). One that does not return normally is stopped there: the agent logs that at Error level with the stack, and goes on as if the function had returned an error. A handler of events that calls runtime.Goexit ends the goroutine that calls it: the agent answers its transition as after an error, logs it, and calls the handler of the next transition on a new goroutine. A function of a poll that calls runtime.Goexit ends the goroutine of Start or Run, which the agent logs; Run's deferred Close still runs.
+The functions of the application in it are called on these goroutines: OnAssignments, OnFile and OnDefaultDERControl on that of Start or Run, during a poll; the handler of the events of a function set on a goroutine of the agent, one per function set, one transition at a time; Readings on another goroutine of Run. The agent waits for each: the poll for those it calls during a poll, the next transition and the Responses of a function set for its handler, the next post of readings for Readings. Close does not wait for a handler or Readings, nor Run for Readings (see Close and AbandonedCallbacks). Those of a poll, and Readings, get the context of Start or of Run, which also ends when the agent is closed; a handler of events gets one that ends when the agent is closed. They may call the methods of the Agent, Close included (see Close). One that does not return normally is stopped there: the agent logs that at Error level with the stack, and goes on as if the function had returned an error. A handler of events that calls runtime.Goexit ends the goroutine that calls it: the agent answers its transition as after an error, logs it, and calls the handler of the next transition on a new goroutine. A function of a poll that calls runtime.Goexit ends the goroutine of Start or Run, which the agent logs; Run's deferred Close still runs.
 
 ### type FunctionSet
 
