@@ -343,12 +343,13 @@ func (s *Server) findOrCreate(ctx context.Context, b *mirrorBatch, list *Node, m
 
 // putPart stores n, a resource at a fixed place in one of its owner's,
 // which the request creates or replaces. When capped, a new one counts
-// against the resources of the owner (room).
+// against the resources of the owner (room, budgetOf).
 func (s *Server) putPart(ctx context.Context, n *Node, capped bool) error {
 	if capped && n.Owner != "" {
-		defer s.lockOwner(n.Owner)()
+		budget := s.budgetOf(n.Owner)
+		defer s.lockBudget(budget)()
 		if _, err := s.store.Get(ctx, n.Href); errors.Is(err, ErrNoNode) {
-			if err := s.room(ctx, n.Owner, 1); err != nil {
+			if err := s.room(ctx, budget, 1); err != nil {
 				return err
 			}
 		}

@@ -138,7 +138,7 @@ var notificationAttemptTimeout = time.Minute
 var notificationSlotWait = 30 * time.Second
 
 // ownerShare is the share of the slots of the notifier of one owner of
-// subscriptions.
+// subscriptions (shareKey).
 type ownerShare struct {
 	sem   chan struct{}
 	users int // attempts that hold or wait for one of its slots
@@ -186,7 +186,10 @@ func newNotifier(s *Server) *notifier {
 		workers = 16
 	}
 	n.sem = make(chan struct{}, workers)
-	n.share = max(1, workers/4)
+	n.share = max(1, workers/8)
+	if per := s.cfg.NotificationWorkersPerOwner; per > 0 {
+		n.share = min(per, workers)
+	}
 	n.slotWait = notificationSlotWait
 	n.timeout = notificationAttemptTimeout
 	n.ctx, n.stop = context.WithCancel(context.Background())
@@ -604,7 +607,7 @@ func (n *notifier) post(ctx context.Context, owner, uri string, body []byte) err
 	if err != nil {
 		return err
 	}
-	release, err := n.acquire(ctx, owner)
+	release, err := n.acquire(ctx, n.shareKey(owner))
 	if err != nil {
 		return err
 	}
@@ -627,6 +630,14 @@ func (n *notifier) post(ctx context.Context, owner, uri string, body []byte) err
 	}
 	return nil
 }
+
+// shareKey returns the owner whose share the subscriptions of the device
+// owner take: the aggregator that manages the device, so that the devices
+// an aggregator registers, whatever their number, share one share with it;
+// one for all the devices the server has no record of (Unrecorded);
+// otherwise the device itself ("" for the operator). It is the budget of
+// the device's resources (budgetOf).
+func (n *notifier) shareKey(owner string) string { return n.s.budgetOf(owner) }
 
 // acquire takes a slot of the share of owner, and then one of the server,
 // and returns the func that releases both. An owner holds at most n.share

@@ -48,7 +48,15 @@ pointers, sections and record data.
 
 `server/hostile_test.go` also has one device post into the lists of the
 resources it creates until the server refuses, and checks the number of
-resources it owns. `agent/limits_test.go` has a server list more events
+resources it owns. `server/managed_budget_internal_test.go` has an
+aggregator register EndDevices for LFDIs it makes up until the server
+refuses, by number and by resources, and has the devices of an aggregator
+share one budget while a device of its own keeps its own.
+`server/managed_restart_internal_test.go` restarts a server on its store
+and checks that both bounds hold, and `server/managed_record_internal_test.go`
+that a device without a record creates nothing until provisioned, that a
+record without an EndDevice is removed at start, and the store's faults.
+`agent/limits_test.go` has a server list more events
 than an agent keeps, and `schedule/limits_test.go` bounds the events, the
 comparisons a resolution makes and the transitions that wait for a
 subscriber.
@@ -107,7 +115,7 @@ to interrupt), not for time.
 | L9 Callback calls a public method | `agent` `TestHandlerCallsAgent`; `server` `TestHooksAndConfig` | |
 | L10 Callback calls Close | `agent` `TestCloseFromHandler` (a handler, a `Metrics` method, two handlers at once); `server` `TestServerCloseFromMetrics` (an event, a notification, both at once) | `TestCloseWaitsForHandler` and `TestServerCloseWaitsForMetrics`: a `Close` on another goroutine still waits |
 | L11 Slow callback | `agent` `TestSlowHandler`; `server` `TestHostileReceiverAtClose` and the notification retry tests | A handler that does not return holds back its function set only |
-| L12 Queue at capacity | `schedule` `TestQueueBound`, `TestQueueCompaction`, `TestQueueKeepsUp`; `agent` `TestSlowHandler`, `TestRespond` (Responses kept to send again); `server` `TestNotificationShareOfOwner`, `TestNotificationSlotWaitBounded`, `TestNotificationShareWaitEndsWithClose`, `TestNotificationShareReleased` (the notification slots: one owner's share, the bounded wait, `testing/synctest`); `tlsccm` `TestListenerPendingHandshakeBound` (connections over the bound), `TestListenerOneAddressLeavesPlacesForOthers`, `TestListenerOneSourceCappedAtItsShare`, `TestListenerSixteenSourcesFillThePlaces`, `TestListenerShareOfASource`, `TestListenerBoundBeforeShare`, `TestListenerShareOption` (the share of one source: an IPv4 address, an IPv6 /64), `TestListenerShareReleasedAtHandshakeTimeout`, `TestLogLaneDrops` | |
+| L12 Queue at capacity | `schedule` `TestQueueBound`, `TestQueueCompaction`, `TestQueueKeepsUp`; `agent` `TestSlowHandler`, `TestRespond` (Responses kept to send again); `server` `TestNotificationShareOfOwner`, `TestNotificationShareOfAnAggregator`, `TestNotificationEightOwnersFillTheWorkers`, `TestNotificationWorkersPerOwner`, `TestNotificationSlotWaitBounded`, `TestNotificationShareWaitEndsWithClose`, `TestNotificationShareReleased` (the notification slots: one owner's share, an aggregator's share with its devices, the bounded wait, `testing/synctest`); `tlsccm` `TestListenerPendingHandshakeBound` (connections over the bound), `TestListenerOneAddressLeavesPlacesForOthers`, `TestListenerOneSourceCappedAtItsShare`, `TestListenerSixteenSourcesFillThePlaces`, `TestListenerShareOfASource`, `TestListenerBoundBeforeShare`, `TestListenerShareOption` (the share of one source: an IPv4 address, an IPv6 /64), `TestListenerShareReleasedAtHandshakeTimeout`, `TestLogLaneDrops` | |
 | L13 Concurrent sessions | `server` `TestAccess`, `TestConcurrentRegistration`; `e2e` with several devices | |
 | L14 Failure during startup | `server` `TestBootstrapGetError`, the store fault sweeps of `faults_internal_test.go`; `discovery` `TestBrowseErrors`, `TestAdvertiseErrors` | Each package's `TestMain` then finds a goroutine a failed start left |
 | L15 Shutdown(ctx) | n/a | no `Shutdown` method |

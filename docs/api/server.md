@@ -396,13 +396,23 @@ type Config struct {
 	// logged; a refusal is counted (Stats.RefusedNotificationURIs).
 	NotificationURIAllowed func(u *url.URL) bool
 	// NotificationWorkers bounds the notifications sent at once: 16 when
-	// zero. The subscriptions of one owner (the device or aggregator that
-	// posted them, or the operator) have at most a quarter of them, and at
-	// least one, at once. An attempt that finds none of its owner's or
-	// none of the server's free within 30 seconds fails with an error that
-	// matches ieee20305.ErrUnavailable, which the default NotificationRetry
+	// zero. The subscriptions of one owner have at most
+	// NotificationWorkersPerOwner of them at once. An owner is the
+	// aggregator that manages the device whose subscriptions they are,
+	// together with every other device it manages and its own
+	// subscriptions; a device no aggregator manages; or the operator. An
+	// attempt that finds none of its owner's or none of the server's free
+	// within 30 seconds fails with an error that matches
+	// ieee20305.ErrUnavailable, which the default NotificationRetry
 	// retries; it is counted (Stats.NotificationSlotTimeouts).
 	NotificationWorkers int
+	// NotificationWorkersPerOwner bounds the notifications of one owner
+	// (see NotificationWorkers) sent at once: an eighth of
+	// NotificationWorkers when zero (2 of the default 16), and at least
+	// one, so that it takes 8 owners to hold every worker; at most
+	// NotificationWorkers; negative is ErrConfiguration. Raise it for an
+	// aggregator whose devices need more at once. Since v0.11.0.
+	NotificationWorkersPerOwner int
 	// NotificationRetry decides whether a notification that could not be
 	// delivered is sent again, and when: when nil, it is sent again while
 	// the listener answers 5xx (503 and 429 included), after a delay that
@@ -437,8 +447,33 @@ type Config struct {
 	// owns stays. 100 times MaxListItems when zero (100000 by default); no
 	// cap when negative, or when zero with a negative MaxListItems. An
 	// operator's requests and Admin are not capped. The server counts
-	// with the Store when it is an OwnerCounter.
+	// with the Store when it is an OwnerCounter. An aggregator and the
+	// devices it manages (DeviceSpec.ManagedBy, or registered by it) have
+	// one cap together: the resources of all of them count against it, so
+	// that the devices an aggregator registers, whatever their number,
+	// take no more than one device may; the server's record of who manages
+	// each of them (see MaxManagedDevices) is one of them. Since v0.11.0;
+	// raise it for an aggregator whose devices need more.
 	MaxDeviceResources int
+	// MaxManagedDevices caps the devices one aggregator registers that the
+	// server was not given (Admin.ProvisionDevice), which it may unless
+	// AssignedDevicesOnly: a registration beyond it is refused with 403,
+	// as a request beyond MaxDeviceResources is, and counted
+	// (Stats.RefusedResources). The devices the operator assigned the
+	// aggregator (DeviceSpec.ManagedBy) do not count. 1000 when zero; no
+	// cap when negative. Since v0.11.0.
+	//
+	// The server keeps, in its Store, a record of each device it creates
+	// an EndDevice for: whether an aggregator manages it, and which. The
+	// record is a Node at /_device/ and the device's LFDI, without a
+	// Value, that no client reads; a persistent Store keeps it as it keeps
+	// any Node. After a restart, a device the aggregator registered is
+	// still its own, and counts against both caps. A device whose
+	// EndDevice the server finds without a record, as in a store of
+	// v0.10.0 and before, creates no resources until the operator
+	// provisions it (Admin.ProvisionDevice) or it posts its EndDevice
+	// itself; such devices share one share of the notification workers.
+	MaxManagedDevices int
 	// EventRetention is how long after its end the server keeps an event in
 	// its scheduler (not in its store): 24 hours when zero.
 	EventRetention time.Duration
@@ -961,6 +996,9 @@ type Server struct {
 	// per list or parent: the last id allocated
 	// the keys of counters
 	// by LFDI
+	// managed are the devices of each aggregator, by the LFDI of the
+	// aggregator and then of the device: those of devices whose
+	// deviceInfo.ManagedBy is set (setDeviceLocked).
 
 	// listLocks serialize the deduplicating creations in a list (Responses,
 	// mirrors) and the readings of a device's mirrors.
@@ -969,7 +1007,8 @@ type Server struct {
 	// posts its EndDevice twice at once gets one.
 
 	// maxOwned is the cap of Config.MaxDeviceResources (0: none), and
-	// refused counts the resources refused for it.
+	// refused counts the resources refused for it. maxManaged is the cap
+	// of Config.MaxManagedDevices (negative: none).
 
 	// trimmed counts the items deleted for Config.MaxListItems, and
 	// uriRefused the notificationURIs NotificationURIAllowed refused.

@@ -70,7 +70,17 @@ it was given (`DeviceSpec.ManagedBy`) and those it registers itself. By
 default an aggregator may register a device the server was not given (as
 CSIP-AUS aggregators do for their sites), never one the operator gave the
 server without assigning it to that aggregator; `Config.AssignedDevicesOnly`
-lets aggregators register only the devices assigned to them.
+lets aggregators register only the devices assigned to them. An aggregator
+registers at most `Config.MaxManagedDevices` (1000) devices the server was
+not given, and it and all the devices it manages own at most
+`Config.MaxDeviceResources` together. The server records in its store
+which aggregator manages each device (nodes at `/_device/<LFDI>`, without
+a value, which no client reads), so that these bounds and the share of
+the notification workers hold after a restart with a persistent store. A
+device whose EndDevice it finds without a record, as in a store of v0.10.0
+or before, creates no resources, and such devices share one share of the
+notification workers, until the operator provisions it
+(`Admin.ProvisionDevice`) or it posts its EndDevice itself.
 
 ### Registration and the PIN
 
@@ -123,6 +133,10 @@ What each one is told of the peer, and how it was established:
 - **Provision devices** (`Admin.ProvisionDevice`) and leave
   `InBandRegistration` off unless unknown devices must register themselves;
   an in-band device is not registered until `Admin.Register` is called.
+  The identities of in-band devices are only as bounded as the TLS trust
+  configuration: every certificate the client CAs issue is a device of
+  its own, with a share of the notification workers of its own. Trust
+  only CAs whose certificates the operator controls.
 - **Assign devices to aggregators** (`DeviceSpec.ManagedBy`) and set
   `Config.AssignedDevicesOnly` unless aggregators must register devices
   the operator did not give the server.
@@ -130,7 +144,9 @@ What each one is told of the peer, and how it was established:
   `MaxLimit` a page of a list, `MaxListItems` the lists devices post to
   (LogEvents, Responses, MirrorUsagePoints, MeterReadings, ReadingSets,
   Readings, FlowReservationResponses), and `MaxDeviceResources` all that
-  one device owns, so that a device cannot grow the server without bound.
+  one device owns, so that a device cannot grow the server without bound;
+  an aggregator and the devices it manages own at most that together, and
+  `MaxManagedDevices` bounds the devices an aggregator registers.
   In a list of every client the cap of `MaxListItems` counts each
   device's own items, so the posts of one device take nothing of
   another's. Deleting a MirrorUsagePoint deletes its UsagePoint. Ended
@@ -203,9 +219,10 @@ limit of zero in a configuration means the default.
 | `server.Config.MaxLimit`: the items of a list page (`l`) | 255 | the page has `MaxLimit` items |
 | `s`, `l` of a list request | 0 to 2^32-1 | 400 outside; a start beyond the list gives an empty page |
 | `server.Config.MaxListItems`: a list clients post to (in a list of every client, the items of each device) | 1000 | the oldest items are deleted; none when negative |
-| `server.Config.MaxDeviceResources`: the resources one device owns | 100 × `MaxListItems` (100000) | 403, counted in `Server.Stats`; none when negative |
+| `server.Config.MaxDeviceResources`: the resources one device owns; an aggregator with every device it manages owns that many together | 100 × `MaxListItems` (100000) | 403, counted in `Server.Stats`; none when negative |
+| `server.Config.MaxManagedDevices`: the devices one aggregator registers that the server was not given (those the operator assigned it do not count) | 1000 | the registration is refused with 403, counted in `Server.Stats`; none when negative |
 | `server.Config.NotificationWorkers`: notifications sent at once | 16 | the others wait, for 30 s at most: the attempt then fails as unavailable (`ErrUnavailable`, which the default `NotificationRetry` retries), counted in `Server.Stats` |
-| The notifications of one owner's subscriptions (a device, an aggregator, the operator) sent at once | a quarter of `NotificationWorkers` (4), at least 1 | as for `NotificationWorkers`: the others of that owner wait, for 30 s at most |
+| `server.Config.NotificationWorkersPerOwner`: the notifications of one owner's subscriptions sent at once. An owner is an aggregator with every device it manages, a device no aggregator manages, or the operator | an eighth of `NotificationWorkers` (2), at least 1: it takes 8 owners to hold every worker | as for `NotificationWorkers`: the others of that owner wait, for 30 s at most |
 | `server.Config.NotificationCancelAfter`: a subscription whose notifications fail | 24 h | the subscription is cancelled |
 | One attempt to deliver a notification | 1 min, whatever the `NotificationClient` | the attempt fails |
 | The answer of a notification's receiver | 64 KiB read | the rest is not read |

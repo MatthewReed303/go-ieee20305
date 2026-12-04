@@ -39,6 +39,25 @@ and verification in [INTEROPERABILITY.md](INTEROPERABILITY.md).
   `HandshakeTimeout` (10 s) at most; a host with more /64s than that (an
   IPv6 /56 or /48) can do so. Raising `MaxPendingPerSource` lowers the
   number of sources it takes.
+- The notification workers are shared by owner: an aggregator with every
+  device it manages, a device no aggregator manages, or the operator,
+  each with at most `Config.NotificationWorkersPerOwner` (an eighth of
+  `NotificationWorkers`). The residual is bounded: it takes 8 owners whose
+  listeners do not answer to hold every worker, each attempt for one
+  minute at most. Without `AssignedDevicesOnly`, the devices an aggregator
+  registers share its owner; with `InBandRegistration`, every certificate
+  the client CAs issue is an owner of its own, so the number of owners is
+  only as bounded as the TLS trust configuration.
+- An aggregator registers at most `Config.MaxManagedDevices` (1000)
+  devices the server was not given, and it and every device it manages
+  own at most `Config.MaxDeviceResources` together. The residual is
+  bounded: each aggregator, a certificate the operator gave
+  `RoleAggregator`, holds one budget, as a device does. The server keeps
+  in its store a record of whether an aggregator manages each device it
+  creates an EndDevice for, so both bounds hold across restarts with a
+  persistent store. A device found in the store without a record (stored
+  by v0.10.0 or before) creates no resources until the operator provisions
+  it or it posts its EndDevice itself.
 - The delivery of notifications is reported in aggregate
   (`server.NotificationMetrics`, by resource), not as a fact per
   notification.
