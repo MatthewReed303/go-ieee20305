@@ -25,8 +25,12 @@ device's next change. The Logger is no longer called while a domain is
 held. In `discovery`, `Advertisement.Close` and the end of `Browse` no
 longer wait without a bound for a transport whose `Close` or `ReadPacket`
 does not return; the goroutines left in the transport are counted. One
-API addition; the behaviour changes are listed under Breaking. The policy pin stays at 1.7, and its move to 1.9 follows in
-its own change.
+API addition; the behaviour changes are listed under Breaking.
+
+The policy pin moves from 1.7 to 1.9 (otfabric/engineering policy 1.8,
+CONC-R01 and CONC-R02 for application code; policy 1.9, GO-001 with the
+Go floor at 1.26). Every finding of the policy 1.8 review of this
+repository is closed, in v0.10.0 to v0.14.0 and tlsccm v0.4.1 to v0.6.0.
 
 Findings of the policy 1.8 review (`audit/reviews/policy-1.8/go-ieee20305.md`
 in otfabric/engineering):
@@ -66,6 +70,10 @@ gorelease against v0.13.0 reports one compatible addition (`discovery.BrowseAban
 ### Added
 
 - discovery: `BrowseAbandonedCallbacks`.
+
+### Changed
+
+- The repository pins otfabric/engineering policy 1.9 (`.otfabric/policy.yaml`, mode `enforce`), and the documentation check runs `otfabric-policy` v1.9.0. AGENTS.md says so.
 
 ### Fixed
 
