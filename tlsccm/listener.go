@@ -4,6 +4,8 @@ package tlsccm
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"sync"
@@ -11,12 +13,22 @@ import (
 	"time"
 
 	ieee20305 "github.com/otfabric/go-ieee20305"
+	"github.com/otfabric/go-ieee20305/internal/callback"
 	"github.com/otfabric/go-ieee20305/tlsccm/internal/gotls"
 )
 
 // defaultHandshakeTimeout bounds a handshake when Options.HandshakeTimeout
 // is zero.
 const defaultHandshakeTimeout = 10 * time.Second
+
+// closeWait bounds the wait of Close for the Close of the inner listener
+// and of the connections in their handshake, and then for the goroutines
+// of the listener: both waits together.
+var closeWait = time.Second
+
+// errCloseExited is the error of a Close of the inner listener that ended
+// its goroutine (runtime.Goexit).
+var errCloseExited = errors.New("tlsccm: the Close of the inner listener did not return")
 
 // maxPending bounds the connections a listener holds before Accept returns
 // them: in their handshake, or handshaken and waiting for Accept. A
@@ -59,6 +71,10 @@ func sourceOf(a net.Addr) (netip.Prefix, bool) {
 	return p, true
 }
 
+// testHookHandshaken, when set by a test, is called each time a handshake
+// returns, before its timer is stopped.
+var testHookHandshaken func()
+
 // testHookReleased, when set by a test, is called each time a connection
 // releases its place among the pending ones.
 var testHookReleased func()
@@ -73,18 +89,23 @@ var testHookReleased func()
 // on a goroutine of its own until then, and at most share of them from one
 // source (sourceOf): a connection over either bound is closed as it is
 // accepted. A connection holds its place in its handshake for at most
-// timeout: the handshake runs no code of the application (the client's
-// certificate is verified by package security), and the end of its
-// context closes the connection, which ends any read or write of it. The
-// Logger is called on a goroutine of its own (logLane), after the
-// connection is closed and its place released, so that a Logger that
-// blocks or panics holds no connection and no place.
+// timeout: the handshake runs no code of the application but the reads
+// and writes of the connection (the client's certificate is verified by
+// package security), and a timer closes the connection at the timeout,
+// which ends any read or write of it. The Logger is called on a goroutine
+// of its own (logLane), after the connection is closed and its place
+// released, so that a Logger that blocks or panics holds no connection and
+// no place.
 //
 // A temporary Accept error goes to the caller, which net/http retries.
-// Close cancels the handshakes in flight, closes the connections Accept
-// has not returned, and returns once every goroutine of the listener has
-// ended, except one that is still in a call of the Logger after
-// logCloseWait: that call is abandoned.
+// Close closes the inner listener and the connections in their handshake
+// on a goroutine of its own, and closes the connections Accept has not
+// returned. It waits for that and for the goroutines of the listener for
+// at most closeWait, and then for a call of the Logger for at most
+// logCloseWait. No goroutine of the listener waits for code of the
+// application: one that is still in it when Close returns (the inner
+// Accept or Close, a read, write or Close of a connection, the Logger) is
+// counted in running, or by the logLane, and ends when that code returns.
 type listener struct {
 	net.Listener
 	timeout time.Duration
@@ -112,7 +133,27 @@ type listener struct {
 
 	ctx    context.Context
 	cancel context.CancelFunc
-	wg     sync.WaitGroup
+
+	// mu guards running, closing, handshaking and the inFlight values;
+	// idle is closed once closing is set and running is 0.
+	mu sync.Mutex
+	// running counts the goroutines of the listener: its accept loop,
+	// its handshakes, the timers of the handshakes, and the closer of
+	// Close. Each is counted before it starts and uncounted as it ends; a
+	// timer is uncounted when it is stopped.
+	running int
+	closing bool
+	idle    chan struct{}
+	// handshaking holds the connections in their handshake, under the TLS
+	// layer, for Close to close.
+	handshaking map[net.Conn]*inFlight
+}
+
+// inFlight is a handshake in progress: the timer that closes its
+// connection at the timeout, and whether Close stopped it.
+type inFlight struct {
+	timer   *time.Timer
+	stopped bool
 }
 
 func newListener(inner net.Listener, log ieee20305.Logger, timeout time.Duration, share int) *listener {
@@ -128,23 +169,49 @@ func newListener(inner net.Listener, log ieee20305.Logger, timeout time.Duration
 		stopped:  make(chan struct{}),
 		ctx:      ctx,
 		cancel:   cancel,
+		running:  1, // acceptLoop
+
+		idle:        make(chan struct{}),
+		handshaking: make(map[net.Conn]*inFlight),
 	}
 	if log != nil {
 		l.log = newLogLane(log)
 	}
-	l.wg.Add(1)
 	go l.acceptLoop()
 	return l
 }
 
+// enter counts a goroutine of the listener before it starts.
+func (l *listener) enter() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.running++
+}
+
+// leave uncounts a goroutine of the listener as it ends; the last one
+// after Close closes idle. No goroutine of the listener waits for another.
+func (l *listener) leave() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.running--; l.running == 0 && l.closing {
+		close(l.idle)
+	}
+}
+
 func (l *listener) acceptLoop() {
-	defer l.wg.Done()
+	defer l.leave()
 	defer close(l.stopped)
 	for {
 		c, err := l.Listener.Accept()
+		if err == nil && l.ctx.Err() != nil {
+			// Accepted as Close closed the listener.
+			_ = c.Close()
+			l.acceptErr = net.ErrClosed
+			return
+		}
 		if err == nil {
 			if release, ok := l.reserve(c); ok {
-				l.wg.Add(1)
+				l.enter()
 				go l.handshake(c, release)
 			}
 			continue
@@ -230,17 +297,26 @@ func temporary(err error) bool {
 
 // handshake completes the handshake of c, which holds a place that release
 // gives back, and hands c to Accept. release is called on this goroutine
-// only.
+// only. A timer closes the connection at the timeout, and Close closes it
+// too: either ends the reads and writes of the handshake. The handshake
+// has no context, so that no goroutine of gotls waits for that Close.
 func (l *listener) handshake(c net.Conn, release func()) {
-	defer l.wg.Done()
+	defer l.leave()
 	defer release()
 	if gc, ok := c.(*gotls.Conn); ok {
-		ctx, cancel := context.WithTimeout(l.ctx, l.timeout)
-		err := gc.HandshakeContext(ctx)
-		cancel()
+		raw := gc.NetConn()
+		h := l.track(raw)
+		if h == nil {
+			_ = closeOf("net.Conn.Close", raw.Close)
+			return
+		}
+		expired, err := l.complete(gc, raw, h)
+		if expired {
+			err = fmt.Errorf("no handshake within %v", l.timeout)
+		}
 		if err != nil {
 			addr := c.RemoteAddr().String()
-			_ = c.Close()
+			_ = closeOf("net.Conn.Close", c.Close)
 			release()
 			// A handshake that Close cut short is not the peer's failure.
 			if l.ctx.Err() == nil {
@@ -249,11 +325,72 @@ func (l *listener) handshake(c net.Conn, release func()) {
 			return
 		}
 	}
+	// A connection reaches this point only with its handshake done and its
+	// timer stopped before it fired: no timer closes it later.
 	select {
 	case l.conns <- c:
 	case <-l.ctx.Done():
-		_ = c.Close()
+		_ = closeOf("net.Conn.Close", c.Close)
 	}
+}
+
+// complete runs the handshake of gc, whose connection is raw, and then
+// untracks raw, on every path: a panic in the connection is an error of
+// the handshake, and runtime.Goexit in it closes raw before the goroutine
+// ends. expired reports that the timer fired: the handshake has failed,
+// whatever it returned, since the timer closes raw.
+func (l *listener) complete(gc *gotls.Conn, raw net.Conn, h *inFlight) (expired bool, err error) {
+	returned := false
+	defer func() {
+		if r := recover(); r != nil {
+			err = callback.Recovered("net.Conn", r)
+		} else if !returned {
+			_ = closeOf("net.Conn.Close", raw.Close)
+		}
+		expired = l.untrack(raw, h)
+	}()
+	err = gc.Handshake()
+	returned = true
+	if testHookHandshaken != nil {
+		testHookHandshaken()
+	}
+	return false, err
+}
+
+// track holds raw among the connections in their handshake, for Close to
+// close, with a timer, counted, that closes it at the timeout; or returns
+// nil once Close has begun.
+func (l *listener) track(raw net.Conn) *inFlight {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closing {
+		return nil
+	}
+	h := &inFlight{}
+	l.running++
+	h.timer = time.AfterFunc(l.timeout, func() { l.expire(raw) })
+	l.handshaking[raw] = h
+	return h
+}
+
+// untrack ends the handshake of raw: it stops its timer, and reports
+// whether the timer had fired.
+func (l *listener) untrack(raw net.Conn, h *inFlight) (expired bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.handshaking, raw)
+	if h.timer.Stop() {
+		l.running-- // this goroutine is counted too: running stays above 0
+		return false
+	}
+	return !h.stopped
+}
+
+// expire closes the connection of a handshake at its timeout, on the
+// timer's goroutine, which track counted.
+func (l *listener) expire(raw net.Conn) {
+	defer l.leave()
+	_ = closeOf("net.Conn.Close", raw.Close)
 }
 
 // Accept returns the next connection whose handshake succeeded.
@@ -273,17 +410,121 @@ func (l *listener) Accept() (net.Conn, error) {
 		return nil, err
 	case <-l.stopped:
 		return nil, l.acceptErr
+	case <-l.ctx.Done():
+		// Closed while the accept loop may still be in the inner Accept.
+		select {
+		case <-l.stopped:
+			return nil, l.acceptErr
+		default:
+			return nil, net.ErrClosed
+		}
 	}
 }
 
-// Close stops accepting, cancels the handshakes in flight, and waits for
-// the goroutines of the listener, which call no code of the application
-// but the inner listener; then for the goroutine of the Logger for at most
-// logCloseWait.
+// Close stops accepting: it closes the inner listener and the connections
+// in their handshake on a goroutine of its own (closeAll), and ends the
+// waits for Accept. It waits for that goroutine and then for the others of
+// the listener for at most closeWait in all, and then for the goroutine of
+// the Logger for at most logCloseWait. A wait that runs out leaves the
+// goroutines still in code of the application, counted (AbandonedCallbacks),
+// and Close returns an error that matches ieee20305.ErrTimeout. A second
+// Close returns net.ErrClosed.
 func (l *listener) Close() error {
+	// Canceled first: Accept returns no connection after this, and a
+	// connection it returned before is no longer in handshaking.
 	l.cancel()
-	err := l.Listener.Close()
-	l.wg.Wait()
+	l.mu.Lock()
+	if l.closing {
+		l.mu.Unlock()
+		return fmt.Errorf("tlsccm: %w", net.ErrClosed)
+	}
+	l.closing = true
+	l.running++ // closeAll
+	conns := make([]net.Conn, 0, len(l.handshaking))
+	for c, h := range l.handshaking {
+		conns = append(conns, c)
+		// closeAll closes c: a timer that has not fired is not needed.
+		if h.timer.Stop() {
+			h.stopped = true
+			l.running-- // closeAll and the handshake are counted: running stays above 0
+		}
+	}
+	l.mu.Unlock()
+	errc := make(chan error, 1)
+	go l.closeAll(conns, errc)
+	t := time.NewTimer(closeWait)
+	defer t.Stop()
+	var err error
+	select {
+	case err = <-errc:
+		select {
+		case <-l.idle:
+		case <-t.C:
+			err = errors.Join(err, l.timedOut())
+		}
+	case <-t.C:
+		err = l.timedOut()
+	}
 	l.log.close()
 	return err
+}
+
+// closeAll closes the inner listener, sends the error of that to errc, and
+// closes conns. A Close that panics is an error of it.
+func (l *listener) closeAll(conns []net.Conn, errc chan<- error) {
+	defer l.leave()
+	sent := false
+	defer func() {
+		if !sent { // runtime.Goexit in the inner Close
+			errc <- errCloseExited
+		}
+	}()
+	err := closeOf("net.Listener.Close", l.Listener.Close)
+	sent = true
+	errc <- err
+	for _, c := range conns {
+		_ = closeOf("net.Conn.Close", c.Close)
+	}
+}
+
+// closeOf calls a Close of the application: a panic of it is its error.
+func closeOf(name string, f func() error) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = callback.Recovered(name, r)
+		}
+	}()
+	return f()
+}
+
+// timedOut is the error of a Close whose wait ran out.
+func (l *listener) timedOut() error {
+	return fmt.Errorf("%w: tlsccm: the inner listener or a connection did not return within %v of Close", ieee20305.ErrTimeout, closeWait)
+}
+
+// AbandonedCallbacks returns, for a listener of NewListener that was
+// closed, the goroutines that Close left in code of the application, each
+// of which ends when that code returns: the Accept or Close of the inner
+// listener, a read, write or Close of a connection, and a call of
+// Options.Logger. It is 0 before Close, and for any other listener.
+// Since v0.6.0.
+func AbandonedCallbacks(nl net.Listener) int {
+	l, ok := nl.(*listener)
+	if !ok {
+		return 0
+	}
+	l.mu.Lock()
+	closing, n := l.closing, l.running
+	l.mu.Unlock()
+	if !closing {
+		return 0
+	}
+	if l.log != nil {
+		select {
+		case <-l.log.done:
+		default:
+			n++
+		}
+	}
+	return n
 }

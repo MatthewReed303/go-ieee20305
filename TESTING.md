@@ -169,15 +169,21 @@ to C9 and C12 are n/a: the transport has no API of the advertisement to
 call but `Close`, no reservation, no late result, no observer, no store,
 and nothing optional.
 
-The C11 tests of `server`, `agent` and `discovery` also compare the
-goroutines with those before the test (`internal/leakcheck`): after
+The C11 tests of `server`, `agent`, `discovery` and `tlsccm` also
+compare the goroutines with those before the test (`internal/leakcheck`):
+after
 `Close` (or `Run`, or the end of `Browse`) returns, only the goroutines in
 the held code are left, none of the library waits for them, and none is
 left once it returns.
 
 `tlsccm` (C1, C5, C6 for its handshakes and its `Logger`):
 `TestListenerPendingHandshakeBound`, `TestLogLaneDrops` and the share
-tests of L12.
+tests of L12, and `TestStalledPeersAndTheirTimers`; C10
+`TestAnInnerCloseThatFails`, `TestAConnectionThatFailsInItsHandshake`;
+C11 `TestCloseWithHeldApplicationCode` (the inner `Accept` and `Close`, a
+handshake's `Read`, its `Close` by the timer and by `Close`, the
+`Logger`), `TestConnectionsAcceptedAsCloseBegins`; the handshake against
+its timer, in both orders, `TestAHandshakeAndItsTimer`.
 
 ### Goroutine leaks
 

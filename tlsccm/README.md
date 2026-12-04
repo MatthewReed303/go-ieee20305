@@ -46,8 +46,16 @@ the handshake runs no code of the application (certificates are verified by
 `security`), and the timeout closes the connection whatever the peer does. The `Logger` is called on a goroutine of the listener's own, after
 the connection is closed: no connection waits for it. When it does not keep
 up, an entry that finds 64 waiting is dropped, and the number dropped is
-logged after the next entry; an entry whose call panics is lost. `Close`
-waits for a call of the `Logger` in progress for at most a second.
+logged after the next entry; an entry whose call panics is lost.
+
+`Close` closes the inner listener and the connections in their handshake,
+and waits at most a second for them and the listener's goroutines, then at
+most a second for a call of the `Logger` in progress. When the inner
+listener's `Accept` or `Close`, a connection's read, write or `Close`, or
+the `Logger` does not return, `Close` returns an error matching
+`ieee20305.ErrTimeout` (the `Logger` alone: no error), and
+`tlsccm.AbandonedCallbacks(l)` counts the goroutines still in that code
+until they return. No goroutine of the listener waits for them.
 
 ## The copy of crypto/tls
 
