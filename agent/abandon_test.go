@@ -6,6 +6,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -13,6 +14,7 @@ import (
 
 	ieee20305 "github.com/otfabric/go-ieee20305"
 	"github.com/otfabric/go-ieee20305/client"
+	"github.com/otfabric/go-ieee20305/internal/leakcheck"
 	"github.com/otfabric/go-ieee20305/schedule"
 	"github.com/otfabric/go-ieee20305/security"
 )
@@ -74,9 +76,10 @@ func (g *gate) hold() {
 }
 
 // closeAndCheck closes a while application code is held on gate g, and
-// checks that Close returns at once, counts the held code, and that it is
-// counted no more once released.
-func closeAndCheck(t *testing.T, a *Agent, g *gate, what string) {
+// checks that Close returns at once, counts the held code, leaves no
+// goroutine started since before but the held one, and that it is counted
+// no more once released.
+func closeAndCheck(t *testing.T, before leakcheck.Snapshot, a *Agent, g *gate, what string) {
 	t.Helper()
 	synctest.Wait()
 	if g.entered.Load() != 1 {
@@ -101,10 +104,27 @@ func closeAndCheck(t *testing.T, a *Agent, g *gate, what string) {
 	if n := a.AbandonedCallbacks(); n != 1 {
 		t.Errorf("AbandonedCallbacks = %d while %s is held after Close, want 1", n, what)
 	}
+	onlyHeld(t, before, "(*gate).hold", 1)
 	close(g.open)
 	synctest.Wait()
 	if n := a.AbandonedCallbacks(); n != 0 {
 		t.Errorf("AbandonedCallbacks = %d once %s returned, want 0", n, what)
+	}
+	onlyHeld(t, before, "", 0)
+}
+
+// onlyHeld fails t unless the goroutines started since before are n, each
+// in the held code (its stack has frame): no goroutine of the library waits
+// for an abandoned callback.
+func onlyHeld(t *testing.T, before leakcheck.Snapshot, frame string, n int) {
+	t.Helper()
+	left := before.Leaked(0)
+	ok := len(left) == n
+	for _, g := range left {
+		ok = ok && strings.Contains(g.Stack, frame)
+	}
+	if !ok {
+		t.Errorf("want %d goroutine(s), each in %s; %s", n, frame, leakcheck.Report(left))
 	}
 }
 
@@ -115,6 +135,7 @@ func TestCloseAbandonsAHeldHandler(t *testing.T) {
 	for _, where := range []string{"handler", "Metrics.OnEvent"} {
 		t.Run(where, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
+				before := leakcheck.Take()
 				f := newFakeDocs()
 				f.set("/derp/1/derc", derControls(derControl("B1", "")))
 				g := newGate()
@@ -132,7 +153,7 @@ func TestCloseAbandonsAHeldHandler(t *testing.T) {
 					t.Fatal(err)
 				}
 				posted := f.count("POST /rsp")
-				closeAndCheck(t, a, g, where)
+				closeAndCheck(t, before, a, g, where)
 				if n := f.count("POST /rsp"); n != posted {
 					t.Errorf("%d Responses posted after Close, want none", n-posted)
 				}
@@ -158,6 +179,7 @@ func (m *heldMetrics) OnEvent(FunctionSet, schedule.Transition) {
 // waiting for it, and the metering is counted until Readings returns.
 func TestRunDoesNotWaitForHeldReadings(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		before := leakcheck.Take()
 		f := newFakeDocs()
 		f.location("POST /mup", "/mup/1")
 		g := newGate()
@@ -189,12 +211,14 @@ func TestRunDoesNotWaitForHeldReadings(t *testing.T) {
 		if n := a.AbandonedCallbacks(); n != 1 {
 			t.Errorf("AbandonedCallbacks = %d while Readings is held after Run returned, want 1", n)
 		}
+		onlyHeld(t, before, "(*gate).hold", 1)
 		posts := f.count("POST /mup/1")
 		close(g.open)
 		synctest.Wait()
 		if n := a.AbandonedCallbacks(); n != 0 {
 			t.Errorf("AbandonedCallbacks = %d once Readings returned, want 0", n)
 		}
+		onlyHeld(t, before, "", 0)
 		if n := f.count("POST /mup/1"); n != posts {
 			t.Errorf("%d readings posted after Run returned, want none", n-posts)
 		}

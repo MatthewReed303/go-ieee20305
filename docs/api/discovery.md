@@ -85,7 +85,15 @@ Browse finds IEEE 2030.5 servers with multicast DNS: it queries for the PTR reco
 
 Each Service delivered is the receiver's: its TXT map and its slices are shared neither with the browser nor with another Service it delivers, so the receiver may keep and change them.
 
-Browsing goes on until ctx is done; then the channel is closed.
+Browsing goes on until ctx is done; then the channel is closed. The queries after the first are written on a goroutine of their own, and the packets read on another: the channel is closed without waiting for the transport, whose ReadPacket, WritePacket or Close still in progress is counted by BrowseAbandonedCallbacks until it returns; a query queued then is not written. Since v0.14.0; before, the channel was closed once the transport had closed and its ReadPacket had returned, and the queries were written on the goroutine that delivers.
+
+### func BrowseAbandonedCallbacks
+
+```go
+func BrowseAbandonedCallbacks() int
+```
+
+BrowseAbandonedCallbacks returns the goroutines of the browsing of every Browse whose context is done and whose channel is closed that are still in the code of its transport (ReadPacket, WritePacket or Close): they end when it returns, and write nothing more. Since v0.14.0.
 
 ## Types
 
@@ -152,7 +160,7 @@ Advertise writes the first announcement itself, and returns its error. After tha
 func (a *Advertisement) AbandonedCallbacks() int
 ```
 
-AbandonedCallbacks returns, once Close has returned, the goroutines of the advertisement still in the transport's WritePacket: Close did not wait for them. Zero before Close and once they have returned. Since v0.13.0.
+AbandonedCallbacks returns, once Close has returned, the goroutines of the advertisement still in the transport's WritePacket, ReadPacket or Close: Close did not wait for them. Zero before Close and once they have returned. Since v0.13.0; ReadPacket and Close since v0.14.0.
 
 #### func (Advertisement) Close
 
@@ -163,6 +171,8 @@ func (a *Advertisement) Close() error
 Close sends goodbyes for the records of the advertisement, stops answering queries and closes the transport. It returns the error of sending the goodbyes or closing the transport, the same on every call: it may be called more than once, and from several goroutines at once.
 
 The goodbyes are written after the packets queued before them. Close waits for them for at most one second: when the transport has not written them by then (a WritePacket that blocks), Close closes the transport all the same and its error matches ieee20305.ErrTimeout. The goroutine still in WritePacket is not waited for: AbandonedCallbacks counts it until it returns, and it writes nothing more. Since v0.13.0; before, Close waited for every WritePacket in progress and for the goodbyes without a bound.
+
+Then Close closes the transport, and waits for its Close and for its ReadPacket to return for at most one second more: when either has not, Close returns an error that matches ieee20305.ErrTimeout, and AbandonedCallbacks counts the goroutine in it until it returns. A Close of the transport that panics or ends its goroutine is an error of Close. Since v0.14.0; before, Close waited for both without a bound.
 
 #### func (Advertisement) DroppedAnswers
 

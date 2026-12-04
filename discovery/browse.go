@@ -4,12 +4,15 @@ package discovery
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"net"
 	"net/netip"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	ieee20305 "github.com/otfabric/go-ieee20305"
@@ -84,7 +87,14 @@ type BrowseOptions struct {
 // shared neither with the browser nor with another Service it delivers, so
 // the receiver may keep and change them.
 //
-// Browsing goes on until ctx is done; then the channel is closed.
+// Browsing goes on until ctx is done; then the channel is closed. The
+// queries after the first are written on a goroutine of their own, and the
+// packets read on another: the channel is closed without waiting for the
+// transport, whose ReadPacket, WritePacket or Close still in progress is
+// counted by BrowseAbandonedCallbacks until it returns; a query queued then
+// is not written. Since v0.14.0; before, the channel was closed once the
+// transport had closed and its ReadPacket had returned, and the queries
+// were written on the goroutine that delivers.
 func Browse(ctx context.Context, o BrowseOptions) (<-chan Service, error) {
 	t := o.Transport
 	if t == nil {
@@ -120,9 +130,25 @@ func Browse(ctx context.Context, o BrowseOptions) (<-chan Service, error) {
 		return nil, err
 	}
 	out := make(chan Service)
+	b.writes = make(chan []byte, browseQueue)
 	go b.run(ctx, out)
 	return out, nil
 }
+
+// browseQueue is how many messages of queries wait for the transport; a
+// query that finds them all waiting is dropped, and logged: the browser
+// queries again.
+const browseQueue = 16
+
+// abandonedBrowse counts the goroutines of ended browsers still in code of
+// their transport.
+var abandonedBrowse atomic.Int64
+
+// BrowseAbandonedCallbacks returns the goroutines of the browsing of every
+// Browse whose context is done and whose channel is closed that are still
+// in the code of its transport (ReadPacket, WritePacket or Close): they end
+// when it returns, and write nothing more. Since v0.14.0.
+func BrowseAbandonedCallbacks() int { return int(abandonedBrowse.Load()) }
 
 type srvEntry struct {
 	target string
@@ -136,9 +162,17 @@ type txtEntry struct {
 }
 
 type browser struct {
-	t   PacketTransport
-	ifi *net.Interface
-	log ieee20305.Logger
+	t PacketTransport
+	// writes are the messages of queries for the sender.
+	writes chan []byte
+	// inTransport counts the goroutines in code of the transport, and
+	// ended is set when the channel is closed, both under mu: from then
+	// on they count in abandonedBrowse.
+	mu          sync.Mutex
+	inTransport int
+	ended       bool
+	ifi         *net.Interface
+	log         ieee20305.Logger
 	// queries maps the lower-case names browsed for to their subtype
 	// label, "" for the service type; order lists them as given.
 	queries map[string]string
@@ -166,7 +200,7 @@ type resolveState struct {
 
 // send sends the questions qs, in as many messages as it takes to keep
 // each within maxPacket bytes.
-func (b *browser) send(qs []dnsmsg.Question) error {
+func (b *browser) send(qs []dnsmsg.Question, write func([]byte) error) error {
 	for len(qs) > 0 {
 		// The presentation form of a name plus two bytes bounds its
 		// uncompressed wire form; each question adds type and class.
@@ -179,7 +213,7 @@ func (b *browser) send(qs []dnsmsg.Question) error {
 		if err != nil {
 			return err
 		}
-		if err := b.t.WritePacket(data, netip.AddrPort{}); err != nil {
+		if err := write(data); err != nil {
 			return err
 		}
 		qs = qs[n:]
@@ -190,35 +224,133 @@ func (b *browser) send(qs []dnsmsg.Question) error {
 // headerLen is the size of a DNS message header.
 const headerLen = 12
 
+// query writes the first queries, on the caller's goroutine; the browser
+// queues the others (queue).
 func (b *browser) query(unicast bool) error {
+	return b.send(b.questions(unicast), func(data []byte) error { return b.t.WritePacket(data, netip.AddrPort{}) })
+}
+
+// questions returns the PTR questions of the names browsed for.
+func (b *browser) questions(unicast bool) []dnsmsg.Question {
 	qs := make([]dnsmsg.Question, 0, len(b.order))
 	for _, n := range b.order {
 		qs = append(qs, dnsmsg.Question{Name: n, Type: dnsmsg.TypePTR, Class: dnsmsg.ClassINET, Unicast: unicast})
 	}
-	return b.send(qs)
+	return qs
 }
 
-func (b *browser) run(ctx context.Context, out chan<- Service) {
-	in := make(chan packet)
-	readerDone := make(chan struct{})
-	go func() {
-		defer close(readerDone)
-		for {
-			data, src, err := b.t.ReadPacket()
-			if err != nil {
-				close(in)
-				return
-			}
+// queue queues the questions qs for the sender; a message that finds the
+// queue full is dropped.
+func (b *browser) queue(qs []dnsmsg.Question) error {
+	return b.send(qs, func(data []byte) error {
+		select {
+		case b.writes <- data:
+			return nil
+		default:
+			return errors.New("discovery: the queries waiting for the transport are too many: dropped")
+		}
+	})
+}
+
+// enter and leave bracket code of the transport.
+func (b *browser) enter() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.inTransport++
+	if b.ended {
+		abandonedBrowse.Add(1)
+	}
+}
+
+func (b *browser) leave() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.inTransport--
+	if b.ended {
+		abandonedBrowse.Add(-1)
+	}
+}
+
+// end notes that the channel is closed: the goroutines in code of the
+// transport count in abandonedBrowse.
+func (b *browser) end() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.ended = true
+	abandonedBrowse.Add(int64(b.inTransport))
+}
+
+// read reads the packets of the transport into in until ReadPacket fails,
+// then closes in, or until ctx is done.
+func (b *browser) read(ctx context.Context, in chan<- packet) {
+	for {
+		b.enter()
+		data, src, err := b.readPacket()
+		if err != nil {
+			close(in)
+			return
+		}
+		select {
+		case in <- packet{data, src}:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+// readPacket is ReadPacket, which b.enter counted.
+func (b *browser) readPacket() ([]byte, netip.AddrPort, error) {
+	defer b.leave()
+	return b.t.ReadPacket()
+}
+
+// sender writes the queued queries until ctx is done and none is queued;
+// none once the channel is closed.
+func (b *browser) sender(ctx context.Context) {
+	for {
+		var data []byte
+		select {
+		case data = <-b.writes:
+		default:
 			select {
-			case in <- packet{data, src}:
+			case data = <-b.writes:
 			case <-ctx.Done():
 				return
 			}
 		}
-	}()
+		b.enter()
+		if err := b.writePacket(data); err != nil {
+			b.log.Warnf("sending a query: %v", err)
+		}
+	}
+}
+
+// writePacket writes data unless the channel is closed; b.enter counted
+// it.
+func (b *browser) writePacket(data []byte) error {
+	defer b.leave()
+	b.mu.Lock()
+	ended := b.ended
+	b.mu.Unlock()
+	if ended {
+		return nil
+	}
+	return b.t.WritePacket(data, netip.AddrPort{})
+}
+
+func (b *browser) run(ctx context.Context, out chan<- Service) {
+	in := make(chan packet)
+	go b.read(ctx, in)
+	go b.sender(ctx)
 	defer func() {
-		_ = b.t.Close()
-		<-readerDone
+		// The last out: the goroutines in the transport end when it
+		// returns.
+		b.enter()
+		go func() {
+			defer b.leave()
+			_ = b.t.Close()
+		}()
+		b.end()
 		close(out)
 	}()
 
@@ -238,7 +370,7 @@ func (b *browser) run(ctx context.Context, out chan<- Service) {
 			}
 			pending = b.handle(p, time.Now())
 		case <-requery.C:
-			if err := b.query(false); err != nil {
+			if err := b.queue(b.questions(false)); err != nil {
 				b.log.Warnf("sending a query: %v", err)
 			}
 			interval = min(2*interval, maxRequery)
@@ -453,7 +585,7 @@ func (b *browser) reconcile(now time.Time) []Service {
 	// interval when it goes missing again.
 	maps.DeleteFunc(b.resolved, func(q dnsmsg.Question, _ resolveState) bool { return !needed[q] })
 	if len(missing) > 0 {
-		if err := b.send(missing); err != nil {
+		if err := b.queue(missing); err != nil {
 			b.log.Warnf("sending a query: %v", err)
 		}
 	}

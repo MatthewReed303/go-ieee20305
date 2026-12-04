@@ -165,6 +165,7 @@ func Advertise(ctx context.Context, s Service, o AdvertiseOptions) (*Advertiseme
 		case <-a.closing:
 		}
 	})
+	a.live.Add(1) // the reader, in ReadPacket
 	go a.serve()
 	go func() {
 		select {
@@ -192,6 +193,13 @@ func (a *Advertisement) Service() Service { return a.svc }
 // counts it until it returns, and it writes nothing more. Since v0.13.0;
 // before, Close waited for every WritePacket in progress and for the
 // goodbyes without a bound.
+//
+// Then Close closes the transport, and waits for its Close and for its
+// ReadPacket to return for at most one second more: when either has not,
+// Close returns an error that matches ieee20305.ErrTimeout, and
+// AbandonedCallbacks counts the goroutine in it until it returns. A Close
+// of the transport that panics or ends its goroutine is an error of
+// Close. Since v0.14.0; before, Close waited for both without a bound.
 func (a *Advertisement) Close() error {
 	a.closeOnce.Do(func() {
 		close(a.closing)
@@ -218,16 +226,51 @@ func (a *Advertisement) Close() error {
 			timer.Stop()
 		}
 		close(a.gone)
-		a.err = errors.Join(err, a.t.Close())
-		<-a.done
+		a.err = errors.Join(err, a.closeTransport())
 	})
 	return a.err
 }
 
+// closeTransport closes the transport on a goroutine of its own, counted
+// in live, and waits goodbyeWait at most for its Close and then for the
+// reader to return: neither waits for the other.
+func (a *Advertisement) closeTransport() error {
+	closed := make(chan error, 1)
+	a.live.Add(1)
+	go func() {
+		err := errCloseExited
+		defer func() {
+			if r := recover(); r != nil {
+				err = callback.Recovered("PacketTransport.Close", r)
+			}
+			a.live.Add(-1)
+			closed <- err
+		}()
+		err = a.t.Close()
+	}()
+	timer := time.NewTimer(goodbyeWait)
+	defer timer.Stop()
+	select {
+	case err := <-closed:
+		select {
+		case <-a.done:
+			return err
+		case <-timer.C:
+			return errors.Join(err, fmt.Errorf("%w: discovery: the transport's ReadPacket did not return within %v of its Close", ieee20305.ErrTimeout, goodbyeWait))
+		}
+	case <-timer.C:
+		return fmt.Errorf("%w: discovery: the transport's Close did not return within %v", ieee20305.ErrTimeout, goodbyeWait)
+	}
+}
+
+// errCloseExited is the error of a Close of the transport that ended its
+// goroutine.
+var errCloseExited = errors.New("discovery: the transport's Close ended its goroutine (runtime.Goexit)")
+
 // AbandonedCallbacks returns, once Close has returned, the goroutines of
-// the advertisement still in the transport's WritePacket: Close did not
-// wait for them. Zero before Close and once they have returned. Since
-// v0.13.0.
+// the advertisement still in the transport's WritePacket, ReadPacket or
+// Close: Close did not wait for them. Zero before Close and once they have
+// returned. Since v0.13.0; ReadPacket and Close since v0.14.0.
 func (a *Advertisement) AbandonedCallbacks() int {
 	select {
 	case <-a.gone:
@@ -364,6 +407,7 @@ var errWriteExited = errors.New("discovery: the transport's WritePacket ended it
 
 func (a *Advertisement) serve() {
 	defer close(a.done)
+	defer a.live.Add(-1)
 	for {
 		data, src, err := a.t.ReadPacket()
 		if err != nil {
