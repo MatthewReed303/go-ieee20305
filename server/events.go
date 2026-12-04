@@ -34,6 +34,9 @@ type events struct {
 	done  chan struct{}
 	// gid identifies the goroutine of run, which calls EventMetrics.
 	gid atomic.Uint64
+	// failed counts the transitions whose handling code of the application
+	// (EventMetrics, the Profile, the Store) ended by panicking.
+	failed atomic.Uint64
 
 	mu        sync.Mutex
 	lastPrune time.Time
@@ -77,9 +80,11 @@ func (e *events) close(wait bool) {
 func (e *events) runsOn(id uint64) bool { return id != 0 && e.gid.Load() == id }
 
 // run writes the status of the events as they change. When code of the
-// application it calls (EventMetrics, the Store) ends the goroutine
-// (runtime.Goexit), the status of that transition is written as it ends,
-// and run goes on on a new goroutine.
+// application it calls (EventMetrics, the Profile, the Store) ends the
+// goroutine (runtime.Goexit), the status of that transition is written as
+// it ends, and run goes on on a new goroutine. When that code panics, the
+// rest of the handling of that transition is skipped (see contain), and run
+// goes on with the next.
 func (e *events) run(ch <-chan schedule.Transition) {
 	ended := false
 	defer func() {
@@ -92,9 +97,25 @@ func (e *events) run(ch <-chan schedule.Transition) {
 	}()
 	e.gid.Store(goid.ID())
 	for t := range ch {
-		e.apply(t)
+		e.contain(t)
 	}
 	ended = true
+}
+
+// contain applies the transition t, and stops there a panic of the code of
+// the application that apply calls: an EventMetrics that panics is
+// stopped where it is called, and the status is written; a Profile or Store
+// that panics leaves the status of that transition unwritten. The failure
+// is logged at Error level and counted, and the writer goes on with the
+// next transition.
+func (e *events) contain(t schedule.Transition) {
+	defer func() {
+		if r := recover(); r != nil {
+			e.failed.Add(1)
+			callback.Report(e.s.log, callback.Recovered("the status write of event "+t.Event.MRID, r))
+		}
+	}()
+	e.apply(t)
 }
 
 // apply reports the transition t to EventMetrics and writes the status it

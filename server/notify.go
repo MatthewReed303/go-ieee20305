@@ -18,6 +18,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	ieee20305 "github.com/otfabric/go-ieee20305"
@@ -106,6 +107,9 @@ type notifier struct {
 	ctx     context.Context
 	stop    context.CancelFunc
 	wg      sync.WaitGroup
+	// failed counts the attempts that code of the application ended by
+	// panicking or by runtime.Goexit on a worker.
+	failed atomic.Uint64
 
 	mu   sync.Mutex
 	subs map[string]*subscription // by href
@@ -310,22 +314,22 @@ func (n *notifier) schedule(sub *subscription) {
 	go n.work(sub)
 }
 
-// work sends the notifications of sub until it has none to send. When
-// code of the application it calls (a hook, the Store,
-// NotificationURIAllowed, the Authorizer) ends the goroutine
-// (runtime.Goexit), the subscription is left to be notified again at its
-// next change.
+// work sends the notifications of sub until it has none to send. Code of
+// the application it calls (a hook, the Store, the Profile's codec,
+// NotificationRetry, NotificationURIAllowed, the Authorizer, the
+// NotificationClient and its Transport) that panics or ends the goroutine
+// (runtime.Goexit) ends that attempt only: see abandon.
 func (n *notifier) work(sub *subscription) {
 	defer n.wg.Done()
 	returned := false
+	var (
+		kind  string
+		start time.Time // of the delivery in progress, if any
+	)
 	defer func() {
-		if returned {
-			return
+		if !returned {
+			n.abandon(sub, kind, start, recover())
 		}
-		n.mu.Lock()
-		sub.running = false
-		n.mu.Unlock()
-		n.s.log.Errorf("the notification of subscription %s did not return normally (runtime.Goexit in code of the application): it is sent at the next change", sub.href)
 	}()
 	if id := goid.ID(); id != 0 {
 		n.mu.Lock()
@@ -339,7 +343,8 @@ func (n *notifier) work(sub *subscription) {
 	}
 	for {
 		n.mu.Lock()
-		status, kind := sub.status, sub.kind
+		status := sub.status
+		kind = sub.kind
 		if (!sub.dirty && status == NotificationDefault) || n.ctx.Err() != nil || n.subs[sub.href] != sub {
 			sub.running = false
 			n.mu.Unlock()
@@ -348,8 +353,10 @@ func (n *notifier) work(sub *subscription) {
 		}
 		sub.dirty = false
 		n.mu.Unlock()
-		start := time.Now()
+		start = time.Now()
 		err := n.deliver(sub, status)
+		took := time.Since(start)
+		start = time.Time{}
 		if err != nil && sub.ctx.Err() != nil && n.ctx.Err() == nil {
 			// The subscription was deleted: it is notified no more.
 			n.mu.Lock()
@@ -363,7 +370,7 @@ func (n *notifier) work(sub *subscription) {
 			if errors.Is(err, errCancelled) {
 				delivered = nil
 			}
-			n.notified(nm, kind, time.Since(start), delivered)
+			n.notified(nm, kind, took, delivered)
 			if status != NotificationDefault || err != nil {
 				cancelled := status
 				if cancelled == NotificationDefault {
@@ -380,6 +387,35 @@ func (n *notifier) work(sub *subscription) {
 			returned = true
 			return
 		}
+	}
+}
+
+// abandon ends the worker of sub whose call of the application's code did
+// not return normally: value is what that code panicked with, nil for
+// runtime.Goexit. The failure is logged at Error level and counted; the
+// delivery in progress, which started at start, is reported to
+// NotificationMetrics as a notification that failed. The subscription
+// stays: it is notified at its next change, at once when one came during
+// the attempt. The process and the other subscriptions go on.
+func (n *notifier) abandon(sub *subscription, kind string, start time.Time, value any) {
+	n.failed.Add(1)
+	name := "the notification of subscription " + sub.href
+	var failure *callback.Error
+	if value != nil {
+		failure = callback.Recovered(name, value)
+		callback.Report(n.s.log, failure)
+	} else {
+		failure = &callback.Error{Callback: name, Value: "runtime.Goexit in code of the application"}
+		n.s.log.Errorf("%v: it is sent at the next change", failure)
+	}
+	if nm, ok := n.s.metrics.(NotificationMetrics); ok && !start.IsZero() {
+		n.notified(nm, kind, time.Since(start), failure)
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	sub.running = false
+	if sub.dirty && n.subs[sub.href] == sub {
+		n.schedule(sub)
 	}
 }
 

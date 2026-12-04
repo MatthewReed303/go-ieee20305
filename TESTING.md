@@ -118,7 +118,13 @@ Code of the application that does not return normally (a handler, a
 `TestMetricsDoNotReturnNormally`, `TestPollCallbacksDoNotReturnNormally`,
 `TestReadingsDoNotReturnNormally` and `TestLoggerDoesNotReturnNormally` in
 `agent`, and `TestServerMetricsDoNotReturnNormally` and
-`TestServerLoggerDoesNotReturnNormally` in `server`.
+`TestServerLoggerDoesNotReturnNormally` in `server`. On the server's own
+goroutines (C10), `TestNotifierContainsApplicationPanics` covers a `Get`
+hook, the `Store`, the `Profile`'s codec, `NotificationRetry` and the
+`NotificationClient`'s `Transport` on a notifier worker,
+`TestNotifierGoexitDuringChange` a Goexit there with a change during the
+attempt, and `TestEventWriterContainsApplicationPanics` the `Store` and the
+`Profile` on the writer of event states.
 
 ### Goroutine leaks
 

@@ -185,9 +185,19 @@ transition, state or change, on another. A server's `Authorizer` that
 panics refuses with 500; a fact callback (`OnAuthorization`,
 `OnRequestDone`, `OnResponse`, `OnNotification`) that panics is stopped
 and changes no answer. A `Logger` method that does not
-return normally loses its entry. Other code the application gives the
-library (a `Store`, `Hooks`, a `FlowPolicy`, a `RetryPolicy`, a `Clock`, a
-`PacketTransport`) is not stopped: it must return.
+return normally loses its entry. On a server's notifier goroutines, code
+of the application that panics or calls `runtime.Goexit` (a hook that
+reads the resource, the `Store`, the `Profile`'s codec,
+`NotificationRetry`, the `NotificationClient` and its `Transport`) ends
+that attempt only: it is logged at Error level, reported to
+`NotificationMetrics.OnNotification` as a notification that failed, and
+the subscription stays, notified at its next change. On the goroutine
+that writes the states of the events, a `Store` or `Profile` that panics
+is logged at Error level and leaves the state of that transition
+unwritten, and the writer goes on with the next. Elsewhere, other code
+the application gives the library (a `Store`, `Hooks`, a `FlowPolicy`, a
+`RetryPolicy`, a `Clock`, a `PacketTransport`) is not stopped: it must
+return.
 
 A `Close` on a goroutine that runs none of these callbacks waits for
 those in progress, as before.

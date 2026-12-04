@@ -5,6 +5,33 @@ tag, GitHub release). The section of the version below, up to the `---` that
 ends it, is the release's notes. Before v1.0.0 a minor release may change the
 API.
 
+## v0.9.2
+
+**Date:** 2026-12-04
+**Previous release:** v0.9.1
+
+### Summary
+
+The server stops code of the application that panics on its own
+goroutines (otfabric/engineering policy 1.8, CONC-R02, finding SEP-1),
+as it already did on the goroutines of requests. No API change.
+
+Findings of the policy 1.8 review: closes SEP-1. Still open: SEP-2
+(`EventMetrics` and the `Store` block the writer of event states), SEP-3
+(`Close` waits for application code without a bound), SEP-4 to SEP-6,
+SEP-8, SEP-9; SEP-7 is tlsccm's.
+
+### Fixed
+
+- server: code of the application that panicked on a goroutine that delivers notifications (a `Get` hook, the `Store`, the `Profile`'s codec, `NotificationRetry`, the `NotificationClient` and its `Transport`) ended the process. It now ends that attempt only: it is logged at Error level with its stack and reported to `NotificationMetrics.OnNotification` as a notification that failed, and the subscription stays, notified at its next change. The same holds for a `runtime.Goexit` there, which no longer loses a change that came during the attempt.
+- server: a `Store` or `Profile` that panicked on the goroutine that writes the states of the events ended the process. It is logged at Error level, the state of that transition is not written, and the writer goes on with the next transition.
+
+### Tests
+
+- `server`: `TestNotifierContainsApplicationPanics`, `TestNotifierGoexitDuringChange` and `TestEventWriterContainsApplicationPanics` (C10 of otfabric/engineering `standards/concurrency.md`): after the failure the server goes on, the failure is logged and counted, the next change is notified or the next state written, and no goroutine is left behind.
+
+---
+
 ## v0.9.1
 
 **Date:** 2026-11-29
