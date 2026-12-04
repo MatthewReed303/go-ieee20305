@@ -172,10 +172,18 @@ func NewHTTPClient(device tls.Certificate, roots *x509.CertPool, o Options) *htt
 // called on a goroutine of its own, in order, after the connection is
 // closed: a Logger that does not keep up loses entries (at most 64 wait,
 // and the number lost is logged), one that panics loses its entry, and
-// neither holds a connection. Close waits for a call of the Logger in
-// progress for at most a second, and leaves it running after that. Close
-// relies on the inner listener's Close to end a blocked Accept, as
-// net.Listener documents.
+// neither holds a connection.
+//
+// Close closes the inner listener and the connections in their handshake
+// on a goroutine of its own, and waits at most a second for that and for
+// the goroutines of the listener, then at most a second for a call of the
+// Logger in progress. It relies on the inner listener's Close to end a
+// blocked Accept, and on a connection's Close to end its reads and
+// writes, as net.Listener and net.Conn document. When they do not, Close
+// returns an error matching ieee20305.ErrTimeout after the second, and the
+// goroutines still in the inner listener, a connection or the Logger are
+// counted by AbandonedCallbacks until they return; no goroutine of the
+// listener waits for them. A second Close returns net.ErrClosed.
 func NewListener(inner net.Listener, server tls.Certificate, clientCAs *x509.CertPool, o Options) (net.Listener, error) {
 	if clientCAs == nil {
 		return nil, fmt.Errorf("%w: tlsccm: a listener needs the CAs of its clients", ieee20305.ErrConfiguration)

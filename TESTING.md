@@ -177,7 +177,10 @@ left once it returns.
 
 `tlsccm` (C1, C5, C6 for its handshakes and its `Logger`):
 `TestListenerPendingHandshakeBound`, `TestLogLaneDrops` and the share
-tests of L12.
+tests of L12; C10 `TestAnInnerCloseThatFails`; C11
+`TestCloseWithHeldApplicationCode` (the inner `Accept` and `Close`, a
+handshake's `Read`, its `Close` by the timer and by `Close`, the
+`Logger`) and `TestConnectionsAcceptedAsCloseBegins`.
 
 ### Goroutine leaks
 
