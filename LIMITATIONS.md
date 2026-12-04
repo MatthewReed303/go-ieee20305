@@ -30,6 +30,15 @@ and verification in [INTEROPERABILITY.md](INTEROPERABILITY.md).
 - The facts carry no connection key: net/http does not give one. Join a
   request to its connection with `http.Server.ConnContext` and the
   request's `RemoteAddr`.
+- The CCM_8 listener of `tlsccm` holds at most 1024 connections in their
+  handshake or waiting for `Accept`, and at most
+  `tlsccm.Options.MaxPendingPerSource` (64) of one source: an IPv4
+  address, or the /64 prefix of an IPv6 address. The residual is bounded:
+  it takes 16 sources (16 IPv4 addresses, or 16 IPv6 /64s) whose
+  connections say nothing to hold every place, each for
+  `HandshakeTimeout` (10 s) at most; a host with more /64s than that (an
+  IPv6 /56 or /48) can do so. Raising `MaxPendingPerSource` lowers the
+  number of sources it takes.
 - The delivery of notifications is reported in aggregate
   (`server.NotificationMetrics`, by resource), not as a fact per
   notification.

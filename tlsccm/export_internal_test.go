@@ -13,6 +13,23 @@ import (
 // its bound.
 func refusedOf(nl net.Listener) uint64 { return nl.(*listener).refused.Load() }
 
+// refusedSourceOf returns the connections a listener of NewListener closed
+// at the share of their source.
+func refusedSourceOf(nl net.Listener) uint64 { return nl.(*listener).refusedSource.Load() }
+
+// sourcesOf returns the places each source holds in a listener of
+// NewListener.
+func sourcesOf(nl net.Listener) map[string]int {
+	l := nl.(*listener)
+	l.sourceMu.Lock()
+	defer l.sourceMu.Unlock()
+	out := make(map[string]int, len(l.sources))
+	for p, n := range l.sources {
+		out[p.String()] = n
+	}
+	return out
+}
+
 // laneOf returns, for a listener of NewListener with a Logger, the calls of
 // its Logger that did not return normally, the closes that abandoned one,
 // and a channel closed when the goroutine of its Logger has ended.

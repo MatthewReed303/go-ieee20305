@@ -3,7 +3,8 @@
 Releases are cut with the `Release` workflow (semantic versioning, annotated
 tag, GitHub release). The section of the version below, up to the `---` that
 ends it, is the release's notes. Before v1.0.0 a minor release may change the
-API.
+API. From v0.5.0 the nested module tlsccm is released on its own, with its
+notes in [tlsccm/RELEASE.md](tlsccm/RELEASE.md).
 
 ## v0.10.0
 
