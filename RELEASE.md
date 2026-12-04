@@ -6,6 +6,74 @@ ends it, is the release's notes. Before v1.0.0 a minor release may change the
 API. From v0.5.0 the nested module tlsccm is released on its own, with its
 notes in [tlsccm/RELEASE.md](tlsccm/RELEASE.md).
 
+## v0.14.0
+
+**Date:** 2026-12-04
+**Previous release:** v0.13.0
+
+### Summary
+
+The server serializes each change only with the changes of its own
+domain, and waits for that domain within the change's context. The
+domains are a device's registration, a list, a device's mirrors, a
+budget, and a resource whose EventStatus the server keeps. Before, all
+registrations waited on one lock, and lists and nodes waited on locks
+that no context ended.
+
+A registration that the store left unfinished is read back before the
+device's next change. The Logger is no longer called while a domain is
+held. There is no API change; the behaviour changes are listed under
+Breaking. The policy pin stays at 1.7, and its move to 1.9 follows in
+its own change.
+
+Findings of the policy 1.8 review (`audit/reviews/policy-1.8/go-ieee20305.md`
+in otfabric/engineering):
+
+- **Closed:** SEP-4: the `Store` and the `Logger` ran under the registration lock and the locks of lists and nodes, and a `Store` change that did not finish was not treated as uncertain (C9).
+
+### Breaking
+
+gorelease against v0.13.0 reports no API change. Four behaviours change:
+
+- server: **a change waits for its domain within its context, then fails with `ieee20305.ErrUnavailable`** (503 over HTTP).
+  - Before: a registration, `ProvisionDevice`, `Register`, `RemoveDevice` or a DELETE of an EndDevice waited for every other registration in progress, without a bound. The writes of an event's resource, and the creations in a Response or mirror list, waited without a bound for the one in progress.
+  - Now: only the changes of the same device, list, mirrors, budget or resource wait, and each waits only as long as its context allows.
+  - Who notices: an application whose `Store` blocks, and whose clients or `Admin` calls change the same device at the same time. Those calls now get 503 or the error, where before they waited.
+- server: **a `Store` that calls `Admin` with the context it was given, for the domain it is writing or one before it, gets `ieee20305.ErrConflict` at once.**
+  - Before: such a call waited for itself forever, or for every registration.
+  - Who notices: a `Store` that calls `Admin` while it writes. Calling `Admin` for another device, list or resource, later in the order, still works.
+- server: **a registration whose change failed, and which the server could not undo, leaves the device uncertain.**
+  - The device's next change first reads it back from the store, as a start does (its record and its EndDevice), and fails with `ieee20305.ErrUnavailable` until that read succeeds.
+  - Before: the server kept what it believed, and a device whose EndDevice the store had stored, though the call failed, got a second EndDevice.
+  - The `Store` contract now says that a call that returned changes nothing afterwards.
+  - Who notices: an application with a `Store` that fails after it has committed a change, or that commits after it returned.
+- server: **an item whose creation failed partway is deleted** (its node, parts and membership), instead of being left in the store.
+
+### Fixed
+
+- server: registrations of one aggregator in progress at the same time count against `Config.MaxManagedDevices`. Before, the registration lock made them wait for each other instead.
+- server: the `Logger` is called after the server releases the domain it logs about: a registration, a trim of a list, the readings of a mirror.
+
+### Documentation
+
+- API.md (Concurrency), ARCHITECTURE.md (`Store` and `Logger` in "Application code"), TESTING.md (C1, C2, C3, C5, C6, C9, C10 and C11 of `server`), and the `Store` and `Admin` docs.
+
+### Tests
+
+The new tests are in `server/reserve_internal_test.go`. Each fails on the old behaviour: one registration lock, waits that ignore the context, no uncertainty and no undo.
+
+| Row | Test | On the old behaviour |
+|---|---|---|
+| C1 | `TestAHeldStoreHoldsOneDevice`: while one device's registration is held, another device registers, is provisioned and is removed; the held device's next change gets 503 | another device's changes do not return |
+| C5 | `TestEveryChangeWaitsWithinItsContext`: each domain is held and its change gets 503; also `TestRegistrationsInProgressCount` | they do not return |
+| C6 | `TestConflictingChangesWaitWithinTheirContexts`: three rounds of 30 changes each fail at the end of their context, leaving no goroutine or waiter behind | they do not return |
+| C2 and C3 | `TestAStoreThatCallsAdminWithItsContext`, `TestReservationOrder` | the registration does not return |
+| C9 | `TestARegistrationThatDidNotFinish`, `TestARegistrationThatFailedIsUndone`, `TestReconcilingADevice`, `TestDeletionOfAnEndDeviceWhoseDeviceWent`, `TestTheEndDeviceListIsCreatedOnce` | the device is not uncertain; the failed item is left in the store |
+| C10 | `TestAStoreThatDoesNotReturnNormally`: a panic or `runtime.Goexit` after the store committed | the device gets a second EndDevice |
+| C11 | `TestCloseWhileAStoreHoldsARegistration` | a change of the held device after `Close` does not return |
+
+---
+
 ## v0.13.0
 
 **Date:** 2026-12-04

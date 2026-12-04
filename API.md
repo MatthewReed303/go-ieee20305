@@ -443,4 +443,12 @@ See [tlsccm/README.md](tlsccm/README.md).
   goroutines: make them safe for concurrent use, and return quickly.
 - `Logger` and `Metrics` implementations are called synchronously from many
   goroutines: they must be safe for concurrent use and must not block.
-- A `server.Store` must be safe for concurrent use.
+- A `server.Store` must be safe for concurrent use. The server holds, during a call,
+  the domain of the change it makes (a device's registration, a list, a
+  device's mirrors, a budget, an event's resource) and no other; a change
+  of the same domain waits within its context, then fails with
+  `ErrUnavailable` (503). A `Store` must not call `Admin` for the domain
+  it writes: with the context it was given that fails at once with
+  `ErrConflict`. A call that returned changes nothing afterwards; a
+  registration the server could not finish or undo is read back from the
+  store before the device's next change.

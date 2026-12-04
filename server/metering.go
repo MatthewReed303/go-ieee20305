@@ -37,12 +37,17 @@ func (s *Server) createMirror(ctx context.Context, r *Request) (string, error) {
 	}
 	// One mirror per mRID and device: creations in the list are serialized,
 	// and so are the readings of a device.
-	defer s.listLocks.lock(r.Node.Href)()
-	defer s.listLocks.lock("mirror:" + lfdi)()
+	var l later
+	defer l.flush()
+	ctx, h, err := s.res.reserve(ctx, rkey{classList, r.Node.Href}, rkey{classMirror, lfdi})
+	if err != nil {
+		return "", err
+	}
+	defer h.release()
 	readings := mup.MirrorMeterReading
 	mup.MirrorMeterReading = nil
 	b := s.newMirrorBatch(r.Principal, lfdi)
-	defer s.finish(ctx, b)
+	defer s.finish(ctx, b, &l)
 	members, err := s.store.Members(ctx, r.Node.Href)
 	if err != nil {
 		return "", err
@@ -156,9 +161,9 @@ func (b *mirrorBatch) touch(list *Node) {
 }
 
 // finish trims the lists the request added to.
-func (s *Server) finish(ctx context.Context, b *mirrorBatch) {
-	for _, l := range b.trims {
-		s.trim(ctx, l, b.owner)
+func (s *Server) finish(ctx context.Context, b *mirrorBatch, l *later) {
+	for _, list := range b.trims {
+		s.trim(ctx, list, b.owner, l)
 	}
 }
 
@@ -204,9 +209,15 @@ func (s *Server) postMirrorReadings(ctx context.Context, r *Request) (string, er
 	if !s.canChange(r.Principal, r.Node) {
 		return "", httpError(http.StatusForbidden, "%s is not the client's", r.Node.Href)
 	}
-	defer s.listLocks.lock("mirror:" + r.Node.Owner)()
+	var l later
+	defer l.flush()
+	ctx, h, err := s.res.reserve(ctx, rkey{classMirror, r.Node.Owner})
+	if err != nil {
+		return "", err
+	}
+	defer h.release()
 	b := s.newMirrorBatch(r.Principal, r.Node.Owner)
-	defer s.finish(ctx, b)
+	defer s.finish(ctx, b, &l)
 	switch doc := r.Doc.(type) {
 	case *ieee20305.MirrorMeterReading:
 		return s.mirrorReading(ctx, b, r.Node, doc)
@@ -347,7 +358,12 @@ func (s *Server) findOrCreate(ctx context.Context, b *mirrorBatch, list *Node, m
 func (s *Server) putPart(ctx context.Context, n *Node, capped bool) error {
 	if capped && n.Owner != "" {
 		budget := s.budgetOf(n.Owner)
-		defer s.lockBudget(budget)()
+		hctx, h, err := s.reserveBudget(ctx, budget)
+		if err != nil {
+			return err
+		}
+		defer h.release()
+		ctx = hctx
 		if _, err := s.store.Get(ctx, n.Href); errors.Is(err, ErrNoNode) {
 			if err := s.room(ctx, budget, 1); err != nil {
 				return err
@@ -448,7 +464,9 @@ func (s *Server) createFlowReservation(ctx context.Context, r *Request) (string,
 	// Each response is an event of the server's scheduler: a device keeps
 	// as many as it may keep requests.
 	if r.Principal.Role != RoleOperator {
-		s.trim(ctx, responses, responses.Owner)
+		var l later
+		s.trim(ctx, responses, responses.Owner, &l)
+		l.flush()
 	}
 	return href, nil
 }

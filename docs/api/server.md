@@ -116,7 +116,7 @@ type Admin struct {
 }
 ```
 
-Admin manages the resources of a server from Go, as its operator: it bypasses access control and the conformance of methods, and goes through the same store. Tests and applications seed a server with it.
+Admin manages the resources of a server from Go, as its operator: it bypasses access control and the conformance of methods, and goes through the same store. Tests and applications seed a server with it. A change waits for the change of its domain in progress (see Store) within its context, then fails with ieee20305.ErrUnavailable.
 
 #### func (Admin) AddMember
 
@@ -1007,11 +1007,14 @@ type Server struct {
 	// aggregator and then of the device: those of devices whose
 	// deviceInfo.ManagedBy is set (setDeviceLocked).
 
-	// listLocks serialize the deduplicating creations in a list (Responses,
-	// mirrors) and the readings of a device's mirrors.
+	// res are the reservations of the domains of changes (reserve.go):
+	// of a device's registration, so that a device that posts its
+	// EndDevice twice at once gets one; of the deduplicating creations in
+	// a list (Responses, mirrors) and the readings of a device's mirrors;
+	// of a budget; of a node whose EventStatus the server keeps.
 
-	// regMu serializes the creation of EndDevices, so that a device that
-	// posts its EndDevice twice at once gets one.
+	// registering counts the registrations in progress of each aggregator
+	// of devices the server was not given (takeManaged), under mu.
 
 	// maxOwned is the cap of Config.MaxDeviceResources (0: none), and
 	// refused counts the resources refused for it. maxManaged is the cap
@@ -1158,6 +1161,10 @@ type Store interface {
 ```
 
 Store holds the resources of a server. Its methods are safe for concurrent use, and it never hands out a value it holds itself: Get and Members return copies, and Put stores a copy.
+
+The server calls it with the context of the work it does, and holds, during the call, the domain of the change it makes (a device's registration, a list, a device's mirrors, the resources counted against a device, a resource whose EventStatus the server keeps) and no other: changes of another domain go on, and a change of the same domain waits within its own context, then fails with ieee20305.ErrUnavailable (503). A Store must not call Admin for the domain it is writing: with the context it was given, such a call fails at once with ieee20305.ErrConflict (as one for a domain before it in the server's order does); with another context it waits for itself until that context ends.
+
+A call that returns has made its change or not, and changes nothing after it returned. When a change of a device's registration fails (an error, a panic, runtime.Goexit) and the server cannot undo it, the server reads the device back from the store before its next change, as it does at a start; until that succeeds, the device's changes fail with ieee20305.ErrUnavailable. Since v0.14.0.
 
 #### func NewMemStore
 

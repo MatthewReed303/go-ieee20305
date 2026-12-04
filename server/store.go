@@ -56,6 +56,25 @@ func copyNode(n *Node, clone func(any) any) *Node {
 // Store holds the resources of a server. Its methods are safe for
 // concurrent use, and it never hands out a value it holds itself: Get and
 // Members return copies, and Put stores a copy.
+//
+// The server calls it with the context of the work it does, and holds,
+// during the call, the domain of the change it makes (a device's
+// registration, a list, a device's mirrors, the resources counted against
+// a device, a resource whose EventStatus the server keeps) and no other:
+// changes of another domain go on, and a change of the same domain waits
+// within its own context, then fails with ieee20305.ErrUnavailable (503).
+// A Store must not call Admin for the domain it is writing: with the
+// context it was given, such a call fails at once with
+// ieee20305.ErrConflict (as one for a domain before it in the server's
+// order does); with another context it waits for itself until that context
+// ends.
+//
+// A call that returns has made its change or not, and changes nothing
+// after it returned. When a change of a device's registration fails (an
+// error, a panic, runtime.Goexit) and the server cannot undo it, the
+// server reads the device back from the store before its next change, as
+// it does at a start; until that succeeds, the device's changes fail with
+// ieee20305.ErrUnavailable. Since v0.14.0.
 type Store interface {
 	// Get returns the node at href, or an error matching ErrNoNode.
 	Get(ctx context.Context, href string) (*Node, error)

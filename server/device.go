@@ -49,8 +49,13 @@ type DeviceSpec struct {
 // registration it updates.
 func (a *Admin) ProvisionDevice(ctx context.Context, d DeviceSpec) (string, error) {
 	s := a.s
-	s.regMu.Lock()
-	defer s.regMu.Unlock()
+	var l later
+	defer l.flush()
+	ctx, h, err := s.reserveDevices(ctx, d.LFDI.String())
+	if err != nil {
+		return "", err
+	}
+	defer h.release()
 	info := deviceInfo{Edition: d.Edition, Role: d.Role, Provisioned: true}
 	if d.ManagedBy != (security.LFDI{}) {
 		info.ManagedBy = d.ManagedBy.String()
@@ -59,22 +64,25 @@ func (a *Admin) ProvisionDevice(ctx context.Context, d DeviceSpec) (string, erro
 		s.setDevice(d.LFDI, info)
 		return "", nil
 	}
+	h.begin()
 	if err := s.putRecord(ctx, d.LFDI.String(), info); err != nil {
 		return "", err
 	}
 	href := s.device(d.LFDI.String()).EndDevice
 	if href == "" {
-		var err error
 		if href, err = s.newEndDevice(ctx, d.LFDI, d.EndDevice, ""); err != nil {
 			return "", err
 		}
 	}
 	info.EndDevice = href
 	s.setDevice(d.LFDI, info)
-	s.log.Infof("device %s provisioned at %s (%v, %v)", d.LFDI, href, d.Role, d.Edition)
+	l.add(func() { s.log.Infof("device %s provisioned at %s (%v, %v)", d.LFDI, href, d.Role, d.Edition) })
 	if d.Register {
-		return href, a.Register(ctx, d.LFDI, d.PIN)
+		if err := s.register(ctx, h, d.LFDI, d.PIN); err != nil {
+			return href, err
+		}
 	}
+	h.done()
 	return href, nil
 }
 
@@ -82,13 +90,29 @@ func (a *Admin) ProvisionDevice(ctx context.Context, d DeviceSpec) (string, erro
 // Registration, or the Registration it has gets the new PIN.
 func (a *Admin) Register(ctx context.Context, lfdi security.LFDI, pin uint32) error {
 	s := a.s
+	ctx, h, err := s.reserveDevices(ctx, lfdi.String())
+	if err != nil {
+		return err
+	}
+	defer h.release()
+	if err := s.register(ctx, h, lfdi, pin); err != nil {
+		return err
+	}
+	h.done()
+	return nil
+}
+
+// register gives the EndDevice of the device lfdi a Registration with
+// pin, under the hold h of the device.
+func (s *Server) register(ctx context.Context, h *hold, lfdi security.LFDI, pin uint32) error {
 	ed := s.device(lfdi.String()).EndDevice
 	if ed == "" {
 		return fmt.Errorf("%w: device %s has no EndDevice", ieee20305.ErrInvalid, lfdi)
 	}
+	h.begin()
 	href := path.Join(ed, "rg")
 	reg := &ieee20305.Registration{DateTimeRegistered: ieee20305.TimeType(s.clock().Unix()), PIN: ieee20305.PINType(pin)}
-	if err := a.Put(ctx, &Node{Href: href, Resource: "Registration", Value: reg, Owner: lfdi.String(), Parent: ed}); err != nil {
+	if err := s.Admin().Put(ctx, &Node{Href: href, Resource: "Registration", Value: reg, Owner: lfdi.String(), Parent: ed}); err != nil {
 		return err
 	}
 	n, err := s.store.Get(ctx, ed)
@@ -106,9 +130,13 @@ func (a *Admin) Register(ctx context.Context, lfdi security.LFDI, pin uint32) er
 // and forgets the device.
 func (a *Admin) RemoveDevice(ctx context.Context, lfdi security.LFDI) error {
 	s := a.s
-	s.regMu.Lock()
-	defer s.regMu.Unlock()
+	ctx, h, err := s.reserveDevices(ctx, lfdi.String())
+	if err != nil {
+		return err
+	}
+	defer h.release()
 	d := s.device(lfdi.String())
+	h.begin()
 	s.mu.Lock()
 	s.forgetDeviceLocked(lfdi.String())
 	s.mu.Unlock()
@@ -117,7 +145,11 @@ func (a *Admin) RemoveDevice(ctx context.Context, lfdi security.LFDI) error {
 			return err
 		}
 	}
-	return s.deleteRecord(ctx, lfdi.String())
+	if err := s.deleteRecord(ctx, lfdi.String()); err != nil {
+		return err
+	}
+	h.done()
+	return nil
 }
 
 // EndDevice returns the href of the EndDevice of the device lfdi, or "".
@@ -239,7 +271,7 @@ func recordOf(lfdi string, d deviceInfo) *Node {
 }
 
 // putRecord stores the record of the device lfdi that d says. The caller
-// holds regMu.
+// holds the device.
 func (s *Server) putRecord(ctx context.Context, lfdi string, d deviceInfo) error {
 	n := recordOf(lfdi, d)
 	n.Modified = s.clock()
@@ -256,10 +288,8 @@ func (s *Server) deleteRecord(ctx context.Context, lfdi string) error {
 
 // unprovisionedOf returns the number of devices the aggregator agg
 // manages that the operator did not give the server
-// (Config.MaxManagedDevices).
+// (Config.MaxManagedDevices). The caller holds s.mu.
 func (s *Server) unprovisionedOf(agg string) int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	n := 0
 	for l := range s.managed[agg] {
 		if !s.devices[l].Provisioned {
@@ -273,12 +303,10 @@ func (s *Server) unprovisionedOf(agg string) int {
 // tmpl, with its resources, and returns its href. With a budget (the key
 // of an aggregator's resources, budgetOf) the EndDevice and its parts
 // count against it, and are refused when they do not fit (room). The
-// caller holds regMu.
+// caller holds the device.
 func (s *Server) newEndDevice(ctx context.Context, lfdi security.LFDI, tmpl any, budget string) (string, error) {
-	if _, err := s.store.Get(ctx, EndDeviceListHref); errors.Is(err, ErrNoNode) {
-		if err := s.Admin().Root(ctx, "EndDeviceList", EndDeviceListHref, s.newList("EndDeviceList")); err != nil {
-			return "", err
-		}
+	if err := s.ensureEndDeviceList(ctx); err != nil {
+		return "", err
 	}
 	// The EndDevice of the profile, such as that of CSIP-AUS, from the
 	// template of either type.
@@ -306,12 +334,34 @@ func (s *Server) newEndDevice(ctx context.Context, lfdi security.LFDI, tmpl any,
 		return "", err
 	}
 	if budget != "" {
-		defer s.lockBudget(budget)()
+		var h *hold
+		if ctx, h, err = s.reserveBudget(ctx, budget); err != nil {
+			return "", err
+		}
+		defer h.release()
 		if err := s.room(ctx, budget, 1+s.partCount(list.Resource)); err != nil {
 			return "", err
 		}
 	}
 	return s.createItem(ctx, list, doc, lfdi.String(), false)
+}
+
+// ensureEndDeviceList creates the EndDeviceList at EndDeviceListHref when
+// the store has none: once, as registrations of several devices at once
+// may find none.
+func (s *Server) ensureEndDeviceList(ctx context.Context) error {
+	if _, err := s.store.Get(ctx, EndDeviceListHref); !errors.Is(err, ErrNoNode) {
+		return nil
+	}
+	ctx, h, err := s.res.reserve(ctx, rkey{classList, EndDeviceListHref})
+	if err != nil {
+		return err
+	}
+	defer h.release()
+	if _, err := s.store.Get(ctx, EndDeviceListHref); !errors.Is(err, ErrNoNode) {
+		return nil
+	}
+	return s.Admin().Root(ctx, "EndDeviceList", EndDeviceListHref, s.newList("EndDeviceList"))
 }
 
 // baseEndDevice returns the EndDevice of IEEE 2030.5 a document is or
@@ -384,11 +434,14 @@ func (s *Server) createEndDevice(ctx context.Context, r *Request) (string, error
 	default:
 		return "", httpError(http.StatusForbidden, "the EndDevice of sFDI %d is not the client's", ed.SFDI)
 	}
-	s.regMu.Lock()
-	defer s.regMu.Unlock()
-	s.mu.Lock()
-	known, isKnown := s.devices[lfdi.String()]
-	s.mu.Unlock()
+	var l later
+	defer l.flush()
+	ctx, h, err := s.reserveDevices(ctx, lfdi.String())
+	if err != nil {
+		return "", err
+	}
+	defer h.release()
+	known, isKnown := s.knownDevice(lfdi.String())
 	if isKnown && known.EndDevice != "" {
 		if info.ManagedBy != "" && known.ManagedBy != info.ManagedBy {
 			return "", httpError(http.StatusForbidden, "device %s is not managed by the client", lfdi)
@@ -397,9 +450,11 @@ func (s *Server) createEndDevice(ctx context.Context, r *Request) (string, error
 			// The device itself, by its certificate: no aggregator made it
 			// up, and it is a device of its own from now on.
 			known.Unrecorded = false
+			h.begin()
 			if err := s.putRecord(ctx, lfdi.String(), known); err != nil {
 				return "", err
 			}
+			h.done()
 			s.setDevice(lfdi, known)
 		}
 		return known.EndDevice, nil
@@ -424,25 +479,33 @@ func (s *Server) createEndDevice(ctx context.Context, r *Request) (string, error
 	if info.ManagedBy != "" {
 		budget = info.ManagedBy
 		if !info.Provisioned {
-			if err := s.managedRoom(info.ManagedBy); err != nil {
+			release, err := s.takeManaged(info.ManagedBy)
+			if err != nil {
 				return "", err
 			}
+			defer release()
 		}
 	}
 	// The record first, so that no EndDevice is ever stored without it.
+	h.begin()
 	if err := s.putRecord(ctx, lfdi.String(), info); err != nil {
 		return "", err
 	}
 	href, err := s.newEndDevice(ctx, lfdi, r.Doc, budget)
 	if err != nil {
-		if derr := s.deleteRecord(ctx, lfdi.String()); derr != nil {
-			s.log.Warnf("device %s: deleting its record after a failed registration: %v", lfdi, derr)
+		derr := s.deleteRecord(ctx, lfdi.String())
+		if derr == nil && !errors.Is(err, errUnfinished) {
+			// Nothing of the registration is left.
+			h.done()
+		} else if derr != nil {
+			l.add(func() { s.log.Warnf("device %s: deleting its record after a failed registration: %v", lfdi, derr) })
 		}
 		return "", err
 	}
 	info.EndDevice = href
 	s.setDevice(lfdi, info)
-	s.log.Infof("device %s (sFDI %d) registered its EndDevice %s", lfdi, lfdi.SFDI(), href)
+	h.done()
+	l.add(func() { s.log.Infof("device %s (sFDI %d) registered its EndDevice %s", lfdi, lfdi.SFDI(), href) })
 	return href, nil
 }
 
@@ -460,7 +523,9 @@ func (s *Server) createDefault(ctx context.Context, r *Request) (string, error) 
 		return "", err
 	}
 	if r.Principal.Role != RoleOperator {
-		s.trim(ctx, r.Node, owner)
+		var l later
+		s.trim(ctx, r.Node, owner, &l)
+		l.flush()
 	}
 	return href, nil
 }
@@ -479,7 +544,7 @@ const defaultMaxManagedDevices = 1000
 
 // room returns nil when the devices of budget (a key of budgetOf) may own n
 // more resources, and else the error of a request that would create them:
-// 403. The caller holds the lock of the budget (lockBudget).
+// 403. The caller holds the budget (reserveBudget).
 func (s *Server) room(ctx context.Context, budget string, n int) error {
 	if budget == unrecordedBudget {
 		s.refused.Add(1)
@@ -499,18 +564,27 @@ func (s *Server) room(ctx context.Context, budget string, n int) error {
 	return nil
 }
 
-// managedRoom returns nil when the aggregator agg may register one more
-// device the server was not given, and else the error of the
-// registration: 403 (Config.MaxManagedDevices). The caller holds regMu.
-func (s *Server) managedRoom(agg string) error {
-	if s.maxManaged < 0 {
-		return nil
-	}
-	if have := s.unprovisionedOf(agg); have >= s.maxManaged {
+// takeManaged takes one of the devices the aggregator agg may register
+// that the server was not given (Config.MaxManagedDevices), for a
+// registration until it is done, and returns its release; and else the
+// error of the registration: 403. Registrations of several devices at once
+// take one each.
+func (s *Server) takeManaged(agg string) (func(), error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	have := s.unprovisionedOf(agg) + s.registering[agg]
+	if s.maxManaged >= 0 && have >= s.maxManaged {
 		s.refused.Add(1)
-		return &HTTPError{Status: http.StatusForbidden, Err: fmt.Errorf("%w: aggregator %s registered %d devices, of at most %d (Config.MaxManagedDevices)", errResourceLimit, agg, have, s.maxManaged)}
+		return nil, &HTTPError{Status: http.StatusForbidden, Err: fmt.Errorf("%w: aggregator %s registered %d devices, of at most %d (Config.MaxManagedDevices)", errResourceLimit, agg, have, s.maxManaged)}
 	}
-	return nil
+	s.registering[agg]++
+	return func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.registering[agg]--; s.registering[agg] == 0 {
+			delete(s.registering, agg)
+		}
+	}, nil
 }
 
 // fits is room for a request that creates n resources of owner in several
@@ -521,15 +595,20 @@ func (s *Server) fits(ctx context.Context, r *Request, owner string, n int) erro
 		return nil
 	}
 	budget := s.budgetOf(owner)
-	defer s.lockBudget(budget)()
+	ctx, h, err := s.reserveBudget(ctx, budget)
+	if err != nil {
+		return err
+	}
+	defer h.release()
 	return s.room(ctx, budget, n)
 }
 
-// lockBudget serializes the creations counted against the resources of
+// reserveBudget serializes the creations counted against the resources of
 // budget (a key of budgetOf), so that requests at once do not pass the cap
-// together. It is the innermost of the locks by key: nothing takes another
-// while it holds it, but that of the node it stores.
-func (s *Server) lockBudget(budget string) func() { return s.listLocks.lock("owner:" + budget) }
+// together.
+func (s *Server) reserveBudget(ctx context.Context, budget string) (context.Context, *hold, error) {
+	return s.res.reserve(ctx, rkey{classBudget, budget})
+}
 
 // ownedBy returns the number of nodes of the devices of budget (a key of
 // budgetOf): of the device itself and of each device it manages. It counts
@@ -578,7 +657,8 @@ func (s *Server) ownedBy(ctx context.Context, budget string) (int, error) {
 // client cannot grow the store without end. In a list of every client
 // (owned by no device) it counts and deletes the items of owner alone: the
 // posts of one device take nothing of another's.
-func (s *Server) trim(ctx context.Context, list *Node, owner string) {
+// What it logs, l writes.
+func (s *Server) trim(ctx context.Context, list *Node, owner string, l *later) {
 	max := s.cfg.MaxListItems
 	if max < 0 {
 		return
@@ -605,7 +685,7 @@ func (s *Server) trim(ctx context.Context, list *Node, owner string) {
 			err = s.store.Delete(ctx, m.Href)
 		}
 		if err != nil && !errors.Is(err, ErrNoNode) {
-			s.log.Warnf("trimming %s: deleting %s: %v", list.Href, m.Href, err)
+			l.add(func() { s.log.Warnf("trimming %s: deleting %s: %v", list.Href, m.Href, err) })
 		} else if err == nil {
 			s.trimmed.Add(1)
 		}
@@ -621,15 +701,15 @@ func (s *Server) deleteEndDevice(ctx context.Context, r *Request) error {
 	if !s.canChange(r.Principal, r.Node) {
 		return httpError(http.StatusForbidden, "%s is not the client's", r.Node.Href)
 	}
-	s.regMu.Lock()
-	defer s.regMu.Unlock()
-	var gone []string
+	ctx, h, gone, err := s.reserveEndDevice(ctx, r.Node.Href)
+	if err != nil {
+		return err
+	}
+	defer h.release()
+	h.begin()
 	s.mu.Lock()
-	for lfdi, d := range s.devices {
-		if d.EndDevice != r.Node.Href {
-			continue
-		}
-		gone = append(gone, lfdi)
+	for _, lfdi := range gone {
+		d := s.devices[lfdi]
 		if d.Provisioned && r.Principal.Role != RoleOperator {
 			d.EndDevice = ""
 			s.setDeviceLocked(lfdi, d)
@@ -648,6 +728,121 @@ func (s *Server) deleteEndDevice(ctx context.Context, r *Request) error {
 			return err
 		}
 	}
+	h.done()
+	return nil
+}
+
+// reserveEndDevice reserves the devices whose EndDevice is at href, and
+// returns their LFDIs.
+func (s *Server) reserveEndDevice(ctx context.Context, href string) (context.Context, *hold, []string, error) {
+	for {
+		gone := s.devicesAt(href)
+		hctx, h, err := s.reserveDevices(ctx, gone...)
+		if err != nil {
+			return ctx, nil, nil, err
+		}
+		// A device that registered or went while it waited: again.
+		if now := s.devicesAt(href); slices.Equal(now, gone) {
+			return hctx, h, gone, nil
+		}
+		h.release()
+	}
+}
+
+// devicesAt returns the LFDIs of the devices whose EndDevice is at href,
+// sorted.
+func (s *Server) devicesAt(href string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var at []string
+	for lfdi, d := range s.devices {
+		if d.EndDevice == href {
+			at = append(at, lfdi)
+		}
+	}
+	slices.Sort(at)
+	return at
+}
+
+// reserveDevices reserves the registrations of the devices lfdis, and
+// reconciles first those whose state is uncertain (reconcileDevice): when
+// that fails, the reservation is refused with ieee20305.ErrUnavailable.
+func (s *Server) reserveDevices(ctx context.Context, lfdis ...string) (context.Context, *hold, error) {
+	keys := make([]rkey, len(lfdis))
+	for i, l := range lfdis {
+		keys[i] = rkey{classRegistration, l}
+	}
+	ctx, h, err := s.res.reserve(ctx, keys...)
+	if err != nil {
+		return ctx, nil, err
+	}
+	for _, k := range keys {
+		if !s.res.isUncertain(k) {
+			continue
+		}
+		if err := s.reconcileDevice(ctx, k.name); err != nil {
+			h.release()
+			return ctx, nil, fmt.Errorf("%w: server: %s is uncertain since a change of it did not finish, and reading it back failed: %w", ieee20305.ErrUnavailable, k, err)
+		}
+		s.res.settled(k)
+	}
+	return ctx, h, nil
+}
+
+// reconcileDevice makes what the server knows of the device lfdi what the
+// store holds, after a change of its registration did not finish (it
+// failed, or the code of the application panicked or ended the goroutine,
+// and the store may have made all of it, part of it or none of it): as a
+// start does (loadDevices). The EndDevice of the device is the one the
+// server knew of, or else the first in the store, and the record says
+// whether an aggregator manages it; a record without an EndDevice is
+// deleted. An operator's provisioning of the device stays.
+func (s *Server) reconcileDevice(ctx context.Context, lfdi string) error {
+	rec, err := s.store.Get(ctx, recordPrefix+lfdi)
+	if errors.Is(err, ErrNoNode) {
+		rec, err = nil, nil
+	}
+	if err != nil {
+		return err
+	}
+	hrefs, err := s.store.Hrefs(ctx)
+	if err != nil {
+		return err
+	}
+	d, known := s.knownDevice(lfdi)
+	if !known {
+		d = deviceInfo{Edition: s.cfg.DefaultEdition}
+	}
+	was := d.EndDevice
+	d.EndDevice = ""
+	for _, h := range hrefs {
+		n, err := s.store.Get(ctx, h)
+		if err != nil && !errors.Is(err, ErrNoNode) {
+			return err
+		}
+		if err == nil && n.Resource == "EndDevice" && n.Owner == lfdi && (d.EndDevice == "" || h == was) {
+			d.EndDevice = h
+		}
+	}
+	if d.EndDevice == "" && rec != nil {
+		if err := s.deleteRecord(ctx, lfdi); err != nil {
+			return err
+		}
+	}
+	d.Unrecorded = d.EndDevice != "" && rec == nil
+	if rec != nil {
+		d.ManagedBy = rec.Owner
+		if rec.Resource != recordOwn {
+			d.Provisioned = rec.Resource == recordAssigned
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if d.EndDevice == "" && !d.Provisioned {
+		s.forgetDeviceLocked(lfdi)
+		return nil
+	}
+	s.setDeviceLocked(lfdi, d)
 	return nil
 }
 

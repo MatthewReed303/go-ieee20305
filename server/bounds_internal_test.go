@@ -177,7 +177,7 @@ func TestTrimPlainStore(t *testing.T) {
 		}
 	}
 	list, _ := s.store.Get(ctx, "/lel")
-	s.trim(ctx, list, "A")
+	s.trim(ctx, list, "A", new(later))
 	ms, _ := s.store.Members(ctx, "/lel")
 	if len(ms) != 2 || ms[0].Owner != "B" || ms[1].Href != "/lel/4" {
 		t.Errorf("after trim: %d", len(ms))
