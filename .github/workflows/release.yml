@@ -1,6 +1,6 @@
 name: Release
 
-run-name: Release (${{ inputs.bump }}) from ${{ github.ref_name }}
+run-name: Release ${{ inputs.module }} (${{ inputs.bump }}) from ${{ github.ref_name }}
 
 on:
   workflow_dispatch:
@@ -14,15 +14,31 @@ on:
           - minor
           - major
         default: patch
+      module:
+        description: >-
+          The module to release: go-ieee20305 (tags vX.Y.Z), or the nested
+          module tlsccm (tags tlsccm/vX.Y.Z, notes in tlsccm/RELEASE.md).
+          tlsccm requires a go-ieee20305 release that is already tagged.
+        required: true
+        type: choice
+        options:
+          - go-ieee20305
+          - tlsccm
+        default: go-ieee20305
 
 permissions:
   contents: write
 
 jobs:
   release:
-    uses: otfabric/.github/.github/workflows/go-package-release.yml@v3.8.0
+    uses: otfabric/.github/.github/workflows/go-package-release.yml@v3.9.0
     with:
       bump: ${{ inputs.bump }}
-      release-name-prefix: go-ieee20305
+      module-dir: ${{ inputs.module == 'tlsccm' && 'tlsccm' || '.' }}
+      release-name-prefix: ${{ inputs.module == 'tlsccm' && 'go-ieee20305/tlsccm' || 'go-ieee20305' }}
       update-major-tag: false
+      # No consumers input: a downstream module does not block a release.
+      # Its dependants (audit/dependency-graph.md in otfabric/engineering)
+      # are bumped to the new version after it is cut, each in its own
+      # pull request (standards/release.md).
     secrets: inherit
