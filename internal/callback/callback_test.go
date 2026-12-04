@@ -86,6 +86,28 @@ func TestRescue(t *testing.T) {
 	measured(failing{}, endsAbnormally)
 }
 
+// recovering is a library goroutine that recovers what the application's
+// code ended with itself.
+func recovering(f func()) (err *Error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = Recovered("Hooks.Get", r)
+		}
+	}()
+	f()
+	return nil
+}
+
+func TestRecovered(t *testing.T) {
+	err := recovering(endsAbnormally)
+	if err == nil || err.Callback != "Hooks.Get" || fmt.Sprint(err.Value) != "ended by the test" {
+		t.Fatalf("error %#v", err)
+	}
+	if !strings.Contains(string(err.stack), "endsAbnormally") {
+		t.Errorf("the stack does not name the function:\n%s", err.stack)
+	}
+}
+
 // levels is a LevelLogger that keeps its entries with their level, and
 // does not return normally from an entry that says so.
 type levels []string

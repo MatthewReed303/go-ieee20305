@@ -100,14 +100,14 @@ to interrupt), not for time.
 | L2 Concurrent Close | the same tests, from 8 goroutines | |
 | L3 Close during a blocked read | `agent` `TestCloseEndsRun` (a request the server does not answer); `server` `TestHostileReceiverAtClose` (a receiver that does not answer a notification) | |
 | L4 Close during a write | n/a | `net/http` owns the streams |
-| L5 Close during a handshake | n/a in this module | `net/http` and `crypto/tls` own it; `tlsccm` tests its listener (`TestListenerClose`) |
+| L5 Close during a handshake | n/a in this module | `net/http` and `crypto/tls` own it; `tlsccm` tests its listener (`TestListenerClose`; with a Logger that blocks, `TestListenerPendingHandshakeBound`) |
 | L6 Cancel a pending request | `client` `ErrCanceled` tests (`errors_test.go`); `agent` `TestRunEndsWithContext` | |
 | L7 Late response | n/a | one request per HTTP exchange, no correlation of the library's own |
 | L8 Response after reconnect | n/a | no session state |
 | L9 Callback calls a public method | `agent` `TestHandlerCallsAgent`; `server` `TestHooksAndConfig` | |
 | L10 Callback calls Close | `agent` `TestCloseFromHandler` (a handler, a `Metrics` method, two handlers at once); `server` `TestServerCloseFromMetrics` (an event, a notification, both at once) | `TestCloseWaitsForHandler` and `TestServerCloseWaitsForMetrics`: a `Close` on another goroutine still waits |
 | L11 Slow callback | `agent` `TestSlowHandler`; `server` `TestHostileReceiverAtClose` and the notification retry tests | A handler that does not return holds back its function set only |
-| L12 Queue at capacity | `schedule` `TestQueueBound`, `TestQueueCompaction`, `TestQueueKeepsUp`; `agent` `TestSlowHandler`, `TestRespond` (Responses kept to send again) | |
+| L12 Queue at capacity | `schedule` `TestQueueBound`, `TestQueueCompaction`, `TestQueueKeepsUp`; `agent` `TestSlowHandler`, `TestRespond` (Responses kept to send again); `server` `TestNotificationShareOfOwner`, `TestNotificationSlotWaitBounded`, `TestNotificationShareWaitEndsWithClose`, `TestNotificationShareReleased` (the notification slots: one owner's share, the bounded wait, `testing/synctest`); `tlsccm` `TestListenerPendingHandshakeBound` (connections over the bound), `TestLogLaneDrops` | |
 | L13 Concurrent sessions | `server` `TestAccess`, `TestConcurrentRegistration`; `e2e` with several devices | |
 | L14 Failure during startup | `server` `TestBootstrapGetError`, the store fault sweeps of `faults_internal_test.go`; `discovery` `TestBrowseErrors`, `TestAdvertiseErrors` | Each package's `TestMain` then finds a goroutine a failed start left |
 | L15 Shutdown(ctx) | n/a | no `Shutdown` method |
@@ -118,7 +118,13 @@ Code of the application that does not return normally (a handler, a
 `TestMetricsDoNotReturnNormally`, `TestPollCallbacksDoNotReturnNormally`,
 `TestReadingsDoNotReturnNormally` and `TestLoggerDoesNotReturnNormally` in
 `agent`, and `TestServerMetricsDoNotReturnNormally` and
-`TestServerLoggerDoesNotReturnNormally` in `server`.
+`TestServerLoggerDoesNotReturnNormally` in `server`. On the server's own
+goroutines (C10), `TestNotifierContainsApplicationPanics` covers a `Get`
+hook, the `Store`, the `Profile`'s codec, `NotificationRetry` and the
+`NotificationClient`'s `Transport` on a notifier worker,
+`TestNotifierGoexitDuringChange` a Goexit there with a change during the
+attempt, and `TestEventWriterContainsApplicationPanics` the `Store` and the
+`Profile` on the writer of event states.
 
 ### Goroutine leaks
 

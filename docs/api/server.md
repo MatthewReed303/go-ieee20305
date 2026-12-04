@@ -396,7 +396,12 @@ type Config struct {
 	// logged; a refusal is counted (Stats.RefusedNotificationURIs).
 	NotificationURIAllowed func(u *url.URL) bool
 	// NotificationWorkers bounds the notifications sent at once: 16 when
-	// zero.
+	// zero. The subscriptions of one owner (the device or aggregator that
+	// posted them, or the operator) have at most a quarter of them, and at
+	// least one, at once. An attempt that finds none of its owner's or
+	// none of the server's free within 30 seconds fails with an error that
+	// matches ieee20305.ErrUnavailable, which the default NotificationRetry
+	// retries; it is counted (Stats.NotificationSlotTimeouts).
 	NotificationWorkers int
 	// NotificationRetry decides whether a notification that could not be
 	// delivered is sent again, and when: when nil, it is sent again while
@@ -1048,6 +1053,10 @@ type Stats struct {
 	// Config.NotificationURIAllowed refused: of subscriptions posted or
 	// put, and before attempts to deliver a notification.
 	RefusedNotificationURIs uint64
+	// NotificationSlotTimeouts counts the attempts to deliver a
+	// notification that found no slot within their wait: those of the
+	// subscription's owner, or all Config.NotificationWorkers, stayed busy.
+	NotificationSlotTimeouts uint64
 }
 ```
 

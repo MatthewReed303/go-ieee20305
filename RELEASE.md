@@ -5,6 +5,69 @@ tag, GitHub release). The section of the version below, up to the `---` that
 ends it, is the release's notes. Before v1.0.0 a minor release may change the
 API.
 
+## v0.10.0
+
+**Date:** 2026-12-04
+**Previous release:** v0.9.1
+
+### Summary
+
+Application code on the server's own goroutines and the CCM_8 listener's
+handshakes are contained and bounded (otfabric/engineering policy 1.8,
+CONC-R01 and CONC-R02). The server stops application code that panics on
+the goroutines that deliver notifications and write event states; it
+shares the slots that deliver notifications between the owners of
+subscriptions and bounds the wait for one; tlsccm v0.4.1 bounds the
+connections its listener holds and calls the `Logger` off the handshake
+path. One API addition; one behaviour change, under Breaking.
+
+Findings of the policy 1.8 review this release closes:
+
+- SEP-1 (GHSA-g6fm-628r-pv6c): application code that panicked on the notifier or the event-status writer ended the process.
+- SEP-5 (GHSA-p9g8-9pp2-pg83): the deliveries of one owner of subscriptions could hold every notification slot, with no bound on the wait for one. A `NotificationClient` Transport that ignores the context of its request still holds its slot until it returns: that bound is left to SEP-3 (a bounded `Close` and the accounting of abandoned application code).
+- SEP-7 (GHSA-f5jv-2ghv-r823), in tlsccm v0.4.1: the listener held connections without a bound and called the `Logger` before closing a failed handshake.
+
+Still open: SEP-2, SEP-3, SEP-4, SEP-6, SEP-8, SEP-9.
+
+### Added
+
+- server: `Stats.NotificationSlotTimeouts` counts the attempts to deliver a notification that found no slot within their wait.
+
+### Changed
+
+- server: the subscriptions of one owner (the device or aggregator that posted them, or the operator) have at most a quarter of `Config.NotificationWorkers` (4 of the default 16), and at least one, at once. The deliveries of one device, however many subscriptions it has and however slowly its listeners answer, no longer hold every slot.
+
+### Breaking
+
+No API change is incompatible (gorelease against v0.9.1: a compatible addition). One behaviour changes:
+
+- server: an attempt to deliver a notification waits for a slot for 30 seconds at most, where it waited until a slot was free. It then fails with an error that matches `ieee20305.ErrUnavailable`, and `Config.NotificationRetry` decides, as for a listener that answered 503: the default sends it again after its delay. A `NotificationRetry` of the application that does not retry `ErrUnavailable` cancels the subscription. Under the default the notification is delivered later, with the resource as it is then.
+
+Consumers (otfabric/engineering `audit/dependency-graph.md`): ieee20305ctl and ieee20305-interop's own adapter set no `NotificationRetry`; neither needs a code change.
+
+### Fixed
+
+- server: code of the application that panicked on a goroutine that delivers notifications (a `Get` hook, the `Store`, the `Profile`'s codec, `NotificationRetry`, the `NotificationClient` and its `Transport`) ended the process. It now ends that attempt only: it is logged at Error level with its stack and reported to `NotificationMetrics.OnNotification` as a notification that failed, and the subscription stays, notified at its next change. The same holds for a `runtime.Goexit` there, which no longer loses a change that came during the attempt.
+- server: a `Store` or `Profile` that panicked on the goroutine that writes the states of the events ended the process. It is logged at Error level, the state of that transition is not written, and the writer goes on with the next transition.
+
+### tlsccm v0.4.1
+
+Released with this version as `tlsccm/v0.4.1`. No API change.
+
+- The listener holds at most 1024 connections before `Accept` returns them, in their handshake or handshaken and waiting for `Accept`. A connection over that is closed as soon as it is accepted, and logged. Before, each accepted connection had a goroutine of its own, without a bound.
+- A handshake failure closes its connection and releases its place before it is logged, and the `Logger` is called on a goroutine of the listener's own, in order. A `Logger` that does not keep up loses entries (at most 64 wait; the number lost is logged after the next entry) and holds no connection; one that panics loses its entry, where it ended the process before; one that calls `runtime.Goexit` loses its entry and the listener goes on.
+- `Close` waits for a call of the `Logger` in progress for at most a second, and leaves it running after that; before, it waited for every handshake failure until the `Logger` returned. It still relies on the inner listener's `Close` to end a blocked `Accept`, as `net.Listener` documents.
+
+### Tests
+
+Mapped to C1 to C12 of otfabric/engineering `standards/concurrency.md`:
+
+- `server`: `TestNotifierContainsApplicationPanics`, `TestNotifierGoexitDuringChange`, `TestEventWriterContainsApplicationPanics` (C10): after the failure the server goes on, the failure is logged and counted, the next change is notified or the next state written, and no goroutine is left behind.
+- `server`: `TestNotificationShareOfOwner`, `TestNotificationSlotWaitBounded` (C5), `TestNotificationShareWaitEndsWithClose` (C11) and `TestNotificationShareReleased` (C6), with `testing/synctest` and a Transport without a network.
+- `tlsccm`: `TestListenerLoggerFailureContained` (C10), `TestListenerPendingHandshakeBound` (C1, C5, C11: the abandoned `Logger` call told apart from the listener's own goroutines, none of which is left), `TestListenerFailedHandshakesWithoutLogger` (C1, C6), and `TestLogLaneDrops`, `TestLogLaneGoexit`, `TestLogLaneCloseAbandons` (`testing/synctest`).
+
+---
+
 ## v0.9.1
 
 **Date:** 2026-11-29

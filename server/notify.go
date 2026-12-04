@@ -18,6 +18,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	ieee20305 "github.com/otfabric/go-ieee20305"
@@ -99,13 +100,28 @@ func (w *watchStore) RemoveMember(ctx context.Context, list, member string) erro
 // burst of changes yields one notification with the latest state, never an
 // older state after a newer one.
 type notifier struct {
-	s       *Server
-	client  *http.Client
-	sem     chan struct{}
-	timeout time.Duration // of one attempt
-	ctx     context.Context
-	stop    context.CancelFunc
-	wg      sync.WaitGroup
+	s      *Server
+	client *http.Client
+	// sem has a slot for each notification attempt in progress, at most
+	// NotificationWorkers; an owner holds at most share of them at once.
+	sem      chan struct{}
+	share    int
+	slotWait time.Duration // the most an attempt waits for its slots
+	timeout  time.Duration // of one attempt
+	// shares has the slots each owner of subscriptions holds or waits
+	// for, under sharesMu; an owner that holds and waits for none has
+	// none.
+	sharesMu sync.Mutex
+	shares   map[string]*ownerShare
+	// slotTimeouts counts the attempts that found no slot within
+	// slotWait.
+	slotTimeouts atomic.Uint64
+	ctx          context.Context
+	stop         context.CancelFunc
+	wg           sync.WaitGroup
+	// failed counts the attempts that code of the application ended by
+	// panicking or by runtime.Goexit on a worker.
+	failed atomic.Uint64
 
 	mu   sync.Mutex
 	subs map[string]*subscription // by href
@@ -117,6 +133,22 @@ type notifier struct {
 // notificationAttemptTimeout bounds one attempt to deliver a notification,
 // whatever the timeout of the NotificationClient.
 var notificationAttemptTimeout = time.Minute
+
+// notificationSlotWait bounds the wait of an attempt for its slots.
+var notificationSlotWait = 30 * time.Second
+
+// ownerShare is the share of the slots of the notifier of one owner of
+// subscriptions.
+type ownerShare struct {
+	sem   chan struct{}
+	users int // attempts that hold or wait for one of its slots
+}
+
+// errNoSlot is the error of an attempt that found no slot within
+// notificationSlotWait: those of its owner, or of the server, stayed
+// busy. It matches ieee20305.ErrUnavailable, which the default
+// NotificationRetry retries.
+var errNoSlot = fmt.Errorf("%w: server: every notification slot of the subscription's owner, or of the server, stayed busy", ieee20305.ErrUnavailable)
 
 // subscription is a subscription of the notifier. Its resource, kind,
 // list, uri, limit and owner change under n.mu when the subscription is put
@@ -140,7 +172,7 @@ type subscription struct {
 }
 
 func newNotifier(s *Server) *notifier {
-	n := &notifier{s: s, subs: map[string]*subscription{}, workers: map[uint64]struct{}{}}
+	n := &notifier{s: s, subs: map[string]*subscription{}, workers: map[uint64]struct{}{}, shares: map[string]*ownerShare{}}
 	if c := s.cfg.NotificationClient; c != nil {
 		// A copy that follows no redirect: a listener's 307 or 308 would
 		// otherwise send the POST, with the server's certificate, to a
@@ -154,6 +186,8 @@ func newNotifier(s *Server) *notifier {
 		workers = 16
 	}
 	n.sem = make(chan struct{}, workers)
+	n.share = max(1, workers/4)
+	n.slotWait = notificationSlotWait
 	n.timeout = notificationAttemptTimeout
 	n.ctx, n.stop = context.WithCancel(context.Background())
 	return n
@@ -310,22 +344,22 @@ func (n *notifier) schedule(sub *subscription) {
 	go n.work(sub)
 }
 
-// work sends the notifications of sub until it has none to send. When
-// code of the application it calls (a hook, the Store,
-// NotificationURIAllowed, the Authorizer) ends the goroutine
-// (runtime.Goexit), the subscription is left to be notified again at its
-// next change.
+// work sends the notifications of sub until it has none to send. Code of
+// the application it calls (a hook, the Store, the Profile's codec,
+// NotificationRetry, NotificationURIAllowed, the Authorizer, the
+// NotificationClient and its Transport) that panics or ends the goroutine
+// (runtime.Goexit) ends that attempt only: see abandon.
 func (n *notifier) work(sub *subscription) {
 	defer n.wg.Done()
 	returned := false
+	var (
+		kind  string
+		start time.Time // of the delivery in progress, if any
+	)
 	defer func() {
-		if returned {
-			return
+		if !returned {
+			n.abandon(sub, kind, start, recover())
 		}
-		n.mu.Lock()
-		sub.running = false
-		n.mu.Unlock()
-		n.s.log.Errorf("the notification of subscription %s did not return normally (runtime.Goexit in code of the application): it is sent at the next change", sub.href)
 	}()
 	if id := goid.ID(); id != 0 {
 		n.mu.Lock()
@@ -339,7 +373,8 @@ func (n *notifier) work(sub *subscription) {
 	}
 	for {
 		n.mu.Lock()
-		status, kind := sub.status, sub.kind
+		status := sub.status
+		kind = sub.kind
 		if (!sub.dirty && status == NotificationDefault) || n.ctx.Err() != nil || n.subs[sub.href] != sub {
 			sub.running = false
 			n.mu.Unlock()
@@ -348,8 +383,10 @@ func (n *notifier) work(sub *subscription) {
 		}
 		sub.dirty = false
 		n.mu.Unlock()
-		start := time.Now()
+		start = time.Now()
 		err := n.deliver(sub, status)
+		took := time.Since(start)
+		start = time.Time{}
 		if err != nil && sub.ctx.Err() != nil && n.ctx.Err() == nil {
 			// The subscription was deleted: it is notified no more.
 			n.mu.Lock()
@@ -363,7 +400,7 @@ func (n *notifier) work(sub *subscription) {
 			if errors.Is(err, errCancelled) {
 				delivered = nil
 			}
-			n.notified(nm, kind, time.Since(start), delivered)
+			n.notified(nm, kind, took, delivered)
 			if status != NotificationDefault || err != nil {
 				cancelled := status
 				if cancelled == NotificationDefault {
@@ -380,6 +417,35 @@ func (n *notifier) work(sub *subscription) {
 			returned = true
 			return
 		}
+	}
+}
+
+// abandon ends the worker of sub whose call of the application's code did
+// not return normally: value is what that code panicked with, nil for
+// runtime.Goexit. The failure is logged at Error level and counted; the
+// delivery in progress, which started at start, is reported to
+// NotificationMetrics as a notification that failed. The subscription
+// stays: it is notified at its next change, at once when one came during
+// the attempt. The process and the other subscriptions go on.
+func (n *notifier) abandon(sub *subscription, kind string, start time.Time, value any) {
+	n.failed.Add(1)
+	name := "the notification of subscription " + sub.href
+	var failure *callback.Error
+	if value != nil {
+		failure = callback.Recovered(name, value)
+		callback.Report(n.s.log, failure)
+	} else {
+		failure = &callback.Error{Callback: name, Value: "runtime.Goexit in code of the application"}
+		n.s.log.Errorf("%v: it is sent at the next change", failure)
+	}
+	if nm, ok := n.s.metrics.(NotificationMetrics); ok && !start.IsZero() {
+		n.notified(nm, kind, time.Since(start), failure)
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	sub.running = false
+	if sub.dirty && n.subs[sub.href] == sub {
+		n.schedule(sub)
 	}
 }
 
@@ -432,7 +498,7 @@ func (n *notifier) deliver(sub *subscription, status ieee20305.UInt8) error {
 			return err
 		}
 		status = st
-		err = n.post(sub.ctx, t.uri, body)
+		err = n.post(sub.ctx, t.owner, t.uri, body)
 		if err == nil {
 			if status != NotificationDefault {
 				return errCancelled
@@ -528,21 +594,21 @@ func (n *notifier) principal(lfdi string) Principal {
 	return p
 }
 
-// post sends a notification to uri, within the timeout of one attempt.
-// The URI is checked again here, not only when the subscription was
-// posted: a persistent store may hold subscriptions an earlier
-// configuration accepted.
-func (n *notifier) post(ctx context.Context, uri string, body []byte) error {
+// post sends a notification of a subscription of owner to uri, within
+// the timeout of one attempt, once it holds a slot of the owner's share
+// and one of the server (see acquire). The URI is checked again here, not
+// only when the subscription was posted: a persistent store may hold
+// subscriptions an earlier configuration accepted.
+func (n *notifier) post(ctx context.Context, owner, uri string, body []byte) error {
 	u, err := n.s.notificationURL(uri)
 	if err != nil {
 		return err
 	}
-	select {
-	case n.sem <- struct{}{}:
-	case <-ctx.Done():
-		return ctx.Err()
+	release, err := n.acquire(ctx, owner)
+	if err != nil {
+		return err
 	}
-	defer func() { <-n.sem }()
+	defer release()
 	actx, cancel := context.WithTimeout(ctx, n.timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(actx, http.MethodPost, u.String(), bytes.NewReader(body))
@@ -560,6 +626,59 @@ func (n *notifier) post(ctx context.Context, uri string, body []byte) error {
 		return &ieee20305.StatusError{Method: http.MethodPost, Path: uri, StatusCode: resp.StatusCode}
 	}
 	return nil
+}
+
+// acquire takes a slot of the share of owner, and then one of the server,
+// and returns the func that releases both. An owner holds at most n.share
+// slots at once, so that the deliveries of one device, or of the devices
+// of one aggregator, never take every slot of the server. It waits for
+// both for at most n.slotWait, and fails with errNoSlot after that, or
+// with the error of ctx when ctx ends first.
+func (n *notifier) acquire(ctx context.Context, owner string) (release func(), err error) {
+	n.sharesMu.Lock()
+	o := n.shares[owner]
+	if o == nil {
+		o = &ownerShare{sem: make(chan struct{}, n.share)}
+		n.shares[owner] = o
+	}
+	o.users++
+	n.sharesMu.Unlock()
+	leave := func() {
+		n.sharesMu.Lock()
+		if o.users--; o.users == 0 {
+			delete(n.shares, owner)
+		}
+		n.sharesMu.Unlock()
+	}
+	timer := time.NewTimer(n.slotWait)
+	defer timer.Stop()
+	select {
+	case o.sem <- struct{}{}:
+	case <-ctx.Done():
+		leave()
+		return nil, ctx.Err()
+	case <-timer.C:
+		leave()
+		n.slotTimeouts.Add(1)
+		return nil, errNoSlot
+	}
+	select {
+	case n.sem <- struct{}{}:
+	case <-ctx.Done():
+		<-o.sem
+		leave()
+		return nil, ctx.Err()
+	case <-timer.C:
+		<-o.sem
+		leave()
+		n.slotTimeouts.Add(1)
+		return nil, errNoSlot
+	}
+	return func() {
+		<-n.sem
+		<-o.sem
+		leave()
+	}, nil
 }
 
 // loadSubscriptions indexes the subscriptions of the store, after a

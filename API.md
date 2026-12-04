@@ -269,7 +269,7 @@ func New(cfg Config) (*Server, error)
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request)
 func (s *Server) Admin() *Admin
 func (s *Server) Store() Store
-func (s *Server) Stats() Stats  // RefusedResources, TrimmedResources, RefusedNotificationURIs
+func (s *Server) Stats() Stats  // RefusedResources, TrimmedResources, RefusedNotificationURIs, NotificationSlotTimeouts
 func (s *Server) MetricsExtensions() MetricsExtensions // the optional Metrics found: Notification, Event
 func (s *Server) Close() error  // nil; may be called twice, at once, and from a Metrics method
 ```

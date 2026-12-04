@@ -108,7 +108,7 @@ What a limit leaves out is counted where it happens, and read on demand:
 |---|---|
 | `Agent.EventStats(fs)` | `Refused`: the events of the polls the agent left out beyond `Config.MaxEvents`. `Coalesced`, `Dropped`: the transitions a handler did not get because it had fallen behind |
 | `Scheduler.Stats()` | the same, for one `schedule.Scheduler` |
-| `Server.Stats()` | `RefusedResources`: the resources clients were refused beyond `Config.MaxDeviceResources`. `TrimmedResources`: the items of lists clients post to that the server deleted to keep `Config.MaxListItems`. `RefusedNotificationURIs`: the notificationURIs `Config.NotificationURIAllowed` refused, at a POST or PUT and before deliveries |
+| `Server.Stats()` | `RefusedResources`: the resources clients were refused beyond `Config.MaxDeviceResources`. `TrimmedResources`: the items of lists clients post to that the server deleted to keep `Config.MaxListItems`. `RefusedNotificationURIs`: the notificationURIs `Config.NotificationURIAllowed` refused, at a POST or PUT and before deliveries. `NotificationSlotTimeouts`: the attempts to deliver a notification that found no slot within 30 s, of their owner's share or of `Config.NotificationWorkers` |
 
 ### A Prometheus adapter, in your code
 
@@ -169,7 +169,7 @@ each may do:
 | `server.NotificationMetrics` | the goroutine that delivers the notifications of the subscription | that subscription waits | yes: that `Close` does not wait for the deliveries |
 | `server.EventMetrics` | the one goroutine that writes the states of the events | no other state is written | yes: that `Close` does not wait for it |
 | `client.Metrics`, `client.AttemptMetrics` | the goroutine of the call of the client | the call waits | n/a |
-| `ieee20305.Logger` | any of them | what logs waits | no |
+| `ieee20305.Logger` | any of them; for `tlsccm.NewListener`, a goroutine of the listener's own (see [tlsccm](tlsccm/README.md)) | what logs waits; a `tlsccm` listener waits for nothing: an entry that finds 64 waiting is dropped and counted | no |
 
 A handler, a `Metrics` method or `Readings` that does not return normally
 is stopped where the library calls it. The library logs that at Error
@@ -185,9 +185,19 @@ transition, state or change, on another. A server's `Authorizer` that
 panics refuses with 500; a fact callback (`OnAuthorization`,
 `OnRequestDone`, `OnResponse`, `OnNotification`) that panics is stopped
 and changes no answer. A `Logger` method that does not
-return normally loses its entry. Other code the application gives the
-library (a `Store`, `Hooks`, a `FlowPolicy`, a `RetryPolicy`, a `Clock`, a
-`PacketTransport`) is not stopped: it must return.
+return normally loses its entry. On a server's notifier goroutines, code
+of the application that panics or calls `runtime.Goexit` (a hook that
+reads the resource, the `Store`, the `Profile`'s codec,
+`NotificationRetry`, the `NotificationClient` and its `Transport`) ends
+that attempt only: it is logged at Error level, reported to
+`NotificationMetrics.OnNotification` as a notification that failed, and
+the subscription stays, notified at its next change. On the goroutine
+that writes the states of the events, a `Store` or `Profile` that panics
+is logged at Error level and leaves the state of that transition
+unwritten, and the writer goes on with the next. Elsewhere, other code
+the application gives the library (a `Store`, `Hooks`, a `FlowPolicy`, a
+`RetryPolicy`, a `Clock`, a `PacketTransport`) is not stopped: it must
+return.
 
 A `Close` on a goroutine that runs none of these callbacks waits for
 those in progress, as before.

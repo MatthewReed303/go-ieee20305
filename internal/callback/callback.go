@@ -79,6 +79,14 @@ func Rescue(log Logger, name string) {
 	}
 }
 
+// Recovered is the *Error of the application's code named name that ended
+// with value, which the caller recovered in a function it deferred. The
+// stack is taken as the goroutine unwinds, so it shows where the code
+// failed. It logs nothing.
+func Recovered(name string, value any) *Error {
+	return &Error{Callback: name, Value: value, stack: debug.Stack()}
+}
+
 // lose is deferred around a call of a Logger: an entry whose call does not
 // return normally is lost, since there is nowhere to report it.
 func lose() { _ = recover() }

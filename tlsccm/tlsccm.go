@@ -51,8 +51,9 @@ type Options struct {
 	// HandshakeTimeout bounds a handshake: 10s when zero; negative is
 	// ErrConfiguration.
 	HandshakeTimeout time.Duration
-	// Logger receives the handshake failures of a listener, at Warn (see
-	// ieee20305.Logger); none when nil.
+	// Logger receives the handshake failures of a listener, and the
+	// connections it refuses, at Warn (see ieee20305.Logger), on a
+	// goroutine of its own (see NewListener); none when nil.
 	Logger ieee20305.Logger
 }
 
@@ -142,6 +143,17 @@ func NewHTTPClient(device tls.Certificate, roots *x509.CertPool, o Options) *htt
 // issued. A connection is accepted once its handshake succeeds, within
 // Options.HandshakeTimeout; a failure goes to Options.Logger at Warn.
 // clientCAs is required.
+//
+// The listener holds at most 1024 connections before Accept returns them,
+// in their handshake or handshaken and waiting for Accept: a connection
+// over that is closed as soon as it is accepted, and logged. The Logger is
+// called on a goroutine of its own, in order, after the connection is
+// closed: a Logger that does not keep up loses entries (at most 64 wait,
+// and the number lost is logged), one that panics loses its entry, and
+// neither holds a connection. Close waits for a call of the Logger in
+// progress for at most a second, and leaves it running after that. Close
+// relies on the inner listener's Close to end a blocked Accept, as
+// net.Listener documents.
 func NewListener(inner net.Listener, server tls.Certificate, clientCAs *x509.CertPool, o Options) (net.Listener, error) {
 	if clientCAs == nil {
 		return nil, fmt.Errorf("%w: tlsccm: a listener needs the CAs of its clients", ieee20305.ErrConfiguration)
@@ -150,7 +162,11 @@ func NewListener(inner net.Listener, server tls.Certificate, clientCAs *x509.Cer
 		return nil, fmt.Errorf("%w: tlsccm: a negative handshake timeout %v", ieee20305.ErrConfiguration, o.HandshakeTimeout)
 	}
 	tl := gotls.NewListener(inner, serverConfig(server, clientCAs, o))
-	return newListener(tl, ieee20305.ComponentLogger(o.Logger, "tlsccm"), o.timeout()), nil
+	var log ieee20305.Logger
+	if o.Logger != nil {
+		log = ieee20305.ComponentLogger(o.Logger, "tlsccm")
+	}
+	return newListener(tl, log, o.timeout()), nil
 }
 
 type connKey struct{}
