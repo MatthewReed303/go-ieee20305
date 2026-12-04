@@ -148,9 +148,11 @@ func TestBrowseCancel(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("channel not closed")
 	}
+	// The channel is closed without waiting for the transport, which is
+	// closed on a goroutine of its own.
 	select {
 	case <-n.done:
-	default:
+	case <-time.After(5 * time.Second):
 		t.Error("transport not closed")
 	}
 }

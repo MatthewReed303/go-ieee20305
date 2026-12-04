@@ -159,12 +159,21 @@ mutex run on real time, with bounded waits for the failure only.
 | C11 Shutdown while abandoned | `TestCloseAbandonsHeldApplicationCode` (`AbandonedCallbacks` 1, then 0), `TestServerCloseDoesNotWaitForMetrics`, `TestEventMetricsIsQueuedOutsideApplicationCode`, `TestHostileReceiverAtClose`, `TestNotificationSlotWaitBounded`, `TestAcquireAfterClose`, `TestCloseWithSlowReceiversHeld`, `TestCloseWhileAStoreHoldsARegistration` | `TestCloseAbandonsAHeldHandler`, `TestRunDoesNotWaitForHeldReadings`, `TestRunEndsTheMeteringWhileItSleeps`, `TestCloseDoesNotWaitForHandler` | n/a: no Close |
 | C12 Nothing configured | `TestServeHTTP_AllocationBudgetUnset` | n/a: the agent needs its handlers | `TestNotificationHandler_AllocationBudgetUnset` |
 
-`discovery` (the `PacketTransport` of an advertisement): C1
-`TestAHeldWriteHoldsNoQuery`, C4 `TestCloseFromWritePacket`, C10
-`TestAFailingWritePacket`, C11 `TestCloseWithAHeldWriteIsBounded`; C2,
-C3, C5 to C9 and C12 are n/a: the transport has no API of the
-advertisement to call but `Close`, no reservation, no late result, no
-observer, no store, and nothing optional.
+`discovery` (the `PacketTransport` of an advertisement and of browsing):
+C1 `TestAHeldWriteHoldsNoQuery`, `TestBrowseWithAHeldTransport`, C4
+`TestCloseFromWritePacket`, C10 `TestAFailingWritePacket`,
+`TestATransportCloseThatFails`, C11 `TestCloseWithAHeldWriteIsBounded`,
+`TestCloseWithAHeldTransport` (`ReadPacket`, `Close`),
+`TestBrowseWithAHeldTransport` (`ReadPacket`, `WritePacket`); C2, C3, C5
+to C9 and C12 are n/a: the transport has no API of the advertisement to
+call but `Close`, no reservation, no late result, no observer, no store,
+and nothing optional.
+
+The C11 tests of `server`, `agent` and `discovery` also compare the
+goroutines with those before the test (`internal/leakcheck`): after
+`Close` (or `Run`, or the end of `Browse`) returns, only the goroutines in
+the held code are left, none of the library waits for them, and none is
+left once it returns.
 
 `tlsccm` (C1, C5, C6 for its handshakes and its `Logger`):
 `TestListenerPendingHandshakeBound`, `TestLogLaneDrops` and the share

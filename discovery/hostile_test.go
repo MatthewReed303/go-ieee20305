@@ -17,6 +17,7 @@ import (
 func testBrowser() *browser {
 	b := &browser{
 		t:        failing{},
+		writes:   make(chan []byte, browseQueue),
 		log:      nopLogger{},
 		queries:  map[string]string{strings.ToLower(typeName): ""},
 		order:    []string{typeName},

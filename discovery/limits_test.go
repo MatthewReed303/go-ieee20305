@@ -103,7 +103,7 @@ func TestBrowseResolveBackoff(t *testing.T) {
 		at := now.Add(time.Duration(s) * time.Second)
 		b.expire(at)
 		b.reconcile(at)
-		ps := c.take()
+		ps := c.takeFrom(b)
 		if len(ps) > 0 {
 			sends++
 		}
@@ -136,10 +136,10 @@ func TestBrowseResolveBackoff(t *testing.T) {
 	if _, ok := b.resolved[dnsmsg.Question{Name: strings.ToLower(inst), Type: dnsmsg.TypeSRV, Class: dnsmsg.ClassINET}]; ok {
 		t.Error("resolved record still queried for")
 	}
-	c.take()
+	c.takeFrom(b)
 	b.handle(packetOf(t, rec(inst, 0, true, &dnsmsg.SRV{Port: 80, Target: "x.local"})), now.Add(time.Hour+time.Second))
 	found := false
-	for _, p := range c.take() {
+	for _, p := range c.takeFrom(b) {
 		m, _ := dnsmsg.Parse(p)
 		for _, q := range m.Questions {
 			found = found || (dnsmsg.EqualNames(q.Name, inst) && q.Type == dnsmsg.TypeSRV)
@@ -153,10 +153,10 @@ func TestBrowseResolveBackoff(t *testing.T) {
 // The browser sends what it has to say even when the transport fails.
 func TestBrowseSendError(t *testing.T) {
 	b := testBrowser()
-	if err := b.send([]dnsmsg.Question{{Name: typeName, Type: dnsmsg.TypePTR, Class: dnsmsg.ClassINET}}); err == nil {
+	if err := b.send([]dnsmsg.Question{{Name: typeName, Type: dnsmsg.TypePTR, Class: dnsmsg.ClassINET}}, func(d []byte) error { return b.t.WritePacket(d, netip.AddrPort{}) }); err == nil {
 		t.Error("no error from a failing transport")
 	}
-	if err := b.send([]dnsmsg.Question{{Name: "a..b", Type: dnsmsg.TypePTR, Class: dnsmsg.ClassINET}}); err == nil {
+	if err := b.send([]dnsmsg.Question{{Name: "a..b", Type: dnsmsg.TypePTR, Class: dnsmsg.ClassINET}}, func(d []byte) error { return b.t.WritePacket(d, netip.AddrPort{}) }); err == nil {
 		t.Error("no error for a name that cannot be encoded")
 	}
 }
@@ -190,7 +190,7 @@ func TestBrowseIgnoredPacket(t *testing.T) {
 	b.t = c
 	now := time.Unix(1e9, 0)
 	b.handle(packetOf(t, rec(typeName, 120, false, &dnsmsg.PTR{Target: instanceName("m")})), now)
-	c.take()
+	c.takeFrom(b)
 	for _, p := range []packet{
 		packetOf(t),
 		packetOf(t, rec("_http._tcp.local", 120, false, &dnsmsg.PTR{Target: "x._http._tcp.local"})),
@@ -199,7 +199,7 @@ func TestBrowseIgnoredPacket(t *testing.T) {
 			t.Errorf("services %v", out)
 		}
 	}
-	if ps := c.take(); len(ps) != 0 {
+	if ps := c.takeFrom(b); len(ps) != 0 {
 		t.Errorf("%d queries sent for packets of nothing", len(ps))
 	}
 }
@@ -330,4 +330,17 @@ func TestInterfacePrefixes(t *testing.T) {
 		return
 	}
 	t.Skip("no loopback interface")
+}
+
+// takeFrom writes the queries b queued, as its sender does, and takes
+// what was written.
+func (c *capture) takeFrom(b *browser) [][]byte {
+	for {
+		select {
+		case d := <-b.writes:
+			_ = c.WritePacket(d, netip.AddrPort{})
+		default:
+			return c.take()
+		}
+	}
 }

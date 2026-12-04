@@ -8,12 +8,14 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	ieee20305 "github.com/otfabric/go-ieee20305"
+	"github.com/otfabric/go-ieee20305/internal/leakcheck"
 	"github.com/otfabric/go-ieee20305/schedule"
 )
 
@@ -268,6 +270,7 @@ func TestCloseAbandonsHeldApplicationCode(t *testing.T) {
 	for _, c := range abandonCases {
 		t.Run(c.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
+				before := leakcheck.Take()
 				h := newHeldCode(anyGoroutine)
 				s, run := abandonServer(t, c, h)
 				h.armed.Store(true)
@@ -295,11 +298,13 @@ func TestCloseAbandonsHeldApplicationCode(t *testing.T) {
 				if n := s.AbandonedCallbacks(); n != 1 {
 					t.Errorf("AbandonedCallbacks = %d while %s is held after Close, want 1", n, c.name)
 				}
+				onlyHeld(t, before, "(*heldCode).hold", 1)
 				close(h.open)
 				synctest.Wait()
 				if n := s.AbandonedCallbacks(); n != 0 {
 					t.Errorf("AbandonedCallbacks = %d once %s returned, want 0", n, c.name)
 				}
+				onlyHeld(t, before, "", 0)
 				if err := s.Admin().Put(context.Background(), &Node{Href: "/after", Resource: "Time", Value: &ieee20305.Time{}}); !errors.Is(err, ieee20305.ErrClosed) {
 					t.Errorf("a change after Close: %v, want ErrClosed", err)
 				}
@@ -485,5 +490,20 @@ func (m callingMetrics) OnNotification(string, time.Duration, error) {
 func (m callingMetrics) OnEventTransition(string, schedule.Status, schedule.Status) {
 	if m.events {
 		m.f()
+	}
+}
+
+// onlyHeld fails t unless the goroutines started since before are n, each
+// in the held code (its stack has frame): no goroutine of the library waits
+// for an abandoned callback.
+func onlyHeld(t *testing.T, before leakcheck.Snapshot, frame string, n int) {
+	t.Helper()
+	left := before.Leaked(0)
+	ok := len(left) == n
+	for _, g := range left {
+		ok = ok && strings.Contains(g.Stack, frame)
+	}
+	if !ok {
+		t.Errorf("want %d goroutine(s), each in %s; %s", n, frame, leakcheck.Report(left))
 	}
 }

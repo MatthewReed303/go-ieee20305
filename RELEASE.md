@@ -22,8 +22,10 @@ that no context ended.
 
 A registration that the store left unfinished is read back before the
 device's next change. The Logger is no longer called while a domain is
-held. There is no API change; the behaviour changes are listed under
-Breaking. The policy pin stays at 1.7, and its move to 1.9 follows in
+held. In `discovery`, `Advertisement.Close` and the end of `Browse` no
+longer wait without a bound for a transport whose `Close` or `ReadPacket`
+does not return; the goroutines left in the transport are counted. One
+API addition; the behaviour changes are listed under Breaking. The policy pin stays at 1.7, and its move to 1.9 follows in
 its own change.
 
 Findings of the policy 1.8 review (`audit/reviews/policy-1.8/go-ieee20305.md`
@@ -33,7 +35,7 @@ in otfabric/engineering):
 
 ### Breaking
 
-gorelease against v0.13.0 reports no API change. Four behaviours change:
+gorelease against v0.13.0 reports one compatible addition (`discovery.BrowseAbandonedCallbacks`). Six behaviours change:
 
 - server: **a change waits for its domain within its context, then fails with `ieee20305.ErrUnavailable`** (503 over HTTP).
   - Before: a registration, `ProvisionDevice`, `Register`, `RemoveDevice` or a DELETE of an EndDevice waited for every other registration in progress, without a bound. The writes of an event's resource, and the creations in a Response or mirror list, waited without a bound for the one in progress.
@@ -49,6 +51,22 @@ gorelease against v0.13.0 reports no API change. Four behaviours change:
   - Who notices: an application with a `Store` that fails after it has committed a change, or that commits after it returned.
 - server: **an item whose creation failed partway is deleted** (its node, parts and membership), instead of being left in the store.
 
+- discovery: **`Advertisement.Close` waits for the transport's `Close` and its `ReadPacket` for at most one second** after the goodbyes, then returns an error that matches `ieee20305.ErrTimeout`.
+  - Before: `Close` called the transport's `Close` and then waited for `ReadPacket` to return, both without a bound.
+  - What may still run after `Close` returns: the goroutine in that `Close` or `ReadPacket`, until it returns. `AbandonedCallbacks` counts it.
+  - A transport `Close` that panics or calls `runtime.Goexit` is now an error of `Close`.
+  - Who notices: an application whose `PacketTransport.Close` does not unblock `ReadPacket`, which its contract requires. The transport of `NewMulticastTransport` does.
+- discovery: **when `Browse`'s context ends, its channel is closed without waiting for the transport.**
+  - The transport is closed on a goroutine of its own.
+  - The queries after the first are written on a sender goroutine, from a queue of 16. A query that finds the queue full is dropped and logged, and the browser queries again later.
+  - A goroutine still in the transport's `ReadPacket`, `WritePacket` or `Close` is counted by `discovery.BrowseAbandonedCallbacks` until it returns, and a query queued at that point is not written.
+  - Before: the channel was closed only once the transport had closed and its `ReadPacket` had returned. Before that, a `WritePacket` that blocked held the delivery of services.
+  - Who notices: code that expects the transport to be closed as soon as the channel closes. With the transport of `NewMulticastTransport`, it closes at once.
+
+### Added
+
+- discovery: `BrowseAbandonedCallbacks`.
+
 ### Fixed
 
 - server: registrations of one aggregator in progress at the same time count against `Config.MaxManagedDevices`. Before, the registration lock made them wait for each other instead.
@@ -56,11 +74,11 @@ gorelease against v0.13.0 reports no API change. Four behaviours change:
 
 ### Documentation
 
-- API.md (Concurrency), ARCHITECTURE.md (`Store` and `Logger` in "Application code"), TESTING.md (C1, C2, C3, C5, C6, C9, C10 and C11 of `server`), and the `Store` and `Admin` docs.
+- API.md (Concurrency), ARCHITECTURE.md (`Store`, `Logger` and the `discovery` `PacketTransport` in "Application code"), TESTING.md (C1, C2, C3, C5, C6, C9, C10 and C11 of `server`; `discovery`), and the `Store`, `Admin`, `Browse` and `Advertisement.Close` docs.
 
 ### Tests
 
-The new tests are in `server/reserve_internal_test.go`. Each fails on the old behaviour: one registration lock, waits that ignore the context, no uncertainty and no undo.
+The new tests are in `server/reserve_internal_test.go` and `discovery/lastout_test.go`. Each fails on the old behaviour: one registration lock, waits that ignore the context, no uncertainty and no undo.
 
 | Row | Test | On the old behaviour |
 |---|---|---|
@@ -71,6 +89,10 @@ The new tests are in `server/reserve_internal_test.go`. Each fails on the old be
 | C9 | `TestARegistrationThatDidNotFinish`, `TestARegistrationThatFailedIsUndone`, `TestReconcilingADevice`, `TestDeletionOfAnEndDeviceWhoseDeviceWent`, `TestTheEndDeviceListIsCreatedOnce` | the device is not uncertain; the failed item is left in the store |
 | C10 | `TestAStoreThatDoesNotReturnNormally`: a panic or `runtime.Goexit` after the store committed | the device gets a second EndDevice |
 | C11 | `TestCloseWhileAStoreHoldsARegistration` | a change of the held device after `Close` does not return |
+| C11 (discovery) | `TestCloseWithAHeldTransport` (`ReadPacket`, `Close`) and `TestBrowseWithAHeldTransport` (`ReadPacket`, `WritePacket`) | `Close` does not return; the channel is not closed |
+| C10 (discovery) | `TestATransportCloseThatFails` (panic, `runtime.Goexit`) | the panic reaches the caller of `Close` |
+
+The C11 tests of `server` (every case of `TestCloseAbandonsHeldApplicationCode`), `agent` (`TestCloseAbandonsAHeldHandler`, `TestRunDoesNotWaitForHeldReadings`) and `discovery` also compare the goroutines against those that existed before the test. After `Close`, `Run` or the end of `Browse` returns, only the goroutines in the held code are left, and none is left once that code returns.
 
 ---
 

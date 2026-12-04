@@ -17,6 +17,7 @@ import (
 
 	ieee20305 "github.com/otfabric/go-ieee20305"
 	"github.com/otfabric/go-ieee20305/internal/dnsmsg"
+	"github.com/otfabric/go-ieee20305/internal/leakcheck"
 )
 
 // The transport's WritePacket is code of the application (policy 1.8,
@@ -139,6 +140,7 @@ func TestAHeldWriteHoldsNoQuery(t *testing.T) {
 // returns, and writes nothing more.
 func TestCloseWithAHeldWriteIsBounded(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		before := leakcheck.Take()
 		open := make(chan struct{})
 		g := &gatedWrites{node: newBus().join(), do: func(int) { <-open }}
 		a, err := Advertise(context.Background(), meter("m", 1), AdvertiseOptions{Transport: g})
@@ -159,12 +161,17 @@ func TestCloseWithAHeldWriteIsBounded(t *testing.T) {
 		if n := a.AbandonedCallbacks(); n != 1 {
 			t.Errorf("AbandonedCallbacks = %d with the write held, want 1", n)
 		}
+		// Only the goroutine in the held WritePacket is left: no goroutine
+		// of the advertisement waits for it.
+		synctest.Wait()
+		onlyHeld(t, before, "(*gatedWrites).WritePacket", 1)
 		writes := g.count()
 		close(open)
 		synctest.Wait()
 		if n := a.AbandonedCallbacks(); n != 0 {
 			t.Errorf("AbandonedCallbacks = %d once the write returned, want 0", n)
 		}
+		onlyHeld(t, before, "", 0)
 		if n := g.count(); n != writes {
 			t.Errorf("%d writes after Close returned, want none", n-writes)
 		}
@@ -316,4 +323,19 @@ func TestSenderEdges(t *testing.T) {
 			t.Errorf("DroppedAnswers = %d, want 0", n)
 		}
 	})
+}
+
+// onlyHeld fails t unless the goroutines started since before are n, each
+// in the held code (its stack has frame): no goroutine of the library waits
+// for an abandoned callback.
+func onlyHeld(t *testing.T, before leakcheck.Snapshot, frame string, n int) {
+	t.Helper()
+	left := before.Leaked(0)
+	ok := len(left) == n
+	for _, g := range left {
+		ok = ok && strings.Contains(g.Stack, frame)
+	}
+	if !ok {
+		t.Errorf("want %d goroutine(s), each in %s; %s", n, frame, leakcheck.Report(left))
+	}
 }
