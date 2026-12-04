@@ -14,7 +14,9 @@ import (
 
 // Admin manages the resources of a server from Go, as its operator: it
 // bypasses access control and the conformance of methods, and goes through
-// the same store. Tests and applications seed a server with it.
+// the same store. Tests and applications seed a server with it. A change
+// waits for the change of its domain in progress (see Store) within its
+// context, then fails with ieee20305.ErrUnavailable.
 type Admin struct{ s *Server }
 
 // Admin returns the administration of the server.

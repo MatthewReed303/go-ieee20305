@@ -275,13 +275,15 @@ type Server struct {
 	managed map[string]map[string]struct{}
 	closed  bool
 
-	// listLocks serialize the deduplicating creations in a list (Responses,
-	// mirrors) and the readings of a device's mirrors.
-	listLocks keyLocks
-
-	// regMu serializes the creation of EndDevices, so that a device that
-	// posts its EndDevice twice at once gets one.
-	regMu sync.Mutex
+	// res are the reservations of the domains of changes (reserve.go):
+	// of a device's registration, so that a device that posts its
+	// EndDevice twice at once gets one; of the deduplicating creations in
+	// a list (Responses, mirrors) and the readings of a device's mirrors;
+	// of a budget; of a node whose EventStatus the server keeps.
+	res reservations
+	// registering counts the registrations in progress of each aggregator
+	// of devices the server was not given (takeManaged), under mu.
+	registering map[string]int
 
 	// maxOwned is the cap of Config.MaxDeviceResources (0: none), and
 	// refused counts the resources refused for it. maxManaged is the cap
@@ -352,7 +354,7 @@ func New(cfg Config) (*Server, error) {
 	s := &Server{cfg: cfg, profile: cfg.Profile, store: cfg.Store, clock: cfg.Clock,
 		resources: map[string]ieee20305.ResourceSpec{}, hooks: map[string]Hooks{},
 		counters: map[string]int{}, counted: newHrefIndex(), devices: map[string]deviceInfo{},
-		managed: map[string]map[string]struct{}{}, maxManaged: cfg.MaxManagedDevices}
+		managed: map[string]map[string]struct{}{}, registering: map[string]int{}, maxManaged: cfg.MaxManagedDevices}
 	if s.profile == nil {
 		s.profile = StandardProfile()
 	}

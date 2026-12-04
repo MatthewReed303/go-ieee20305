@@ -289,7 +289,11 @@ func (e *events) transition(em EventMetrics, t schedule.Transition) {
 // cancelled event stays cancelled: a transition the scheduler queued before
 // it learnt of the cancellation does not undo it.
 func (e *events) setStatus(ctx context.Context, href string, to schedule.Status, at time.Time) error {
-	defer e.s.listLocks.lock("node:" + href)()
+	ctx, h, err := e.s.res.reserve(ctx, rkey{classNode, href})
+	if err != nil {
+		return err
+	}
+	defer h.release()
 	n, err := e.s.store.Get(ctx, href)
 	if err != nil {
 		return err
@@ -306,11 +310,15 @@ func (e *events) setStatus(ctx context.Context, href string, to schedule.Status,
 	return e.s.store.Put(ctx, n)
 }
 
-// putNode stores n as a client or the operator changes it: under the lock
-// of its href, keeping the EventStatus the server keeps of an event, unless
+// putNode stores n as a client or the operator changes it: under the
+// reservation of its href, keeping the EventStatus the server keeps of an event, unless
 // n cancels it (the writer's copy of the status may be stale).
 func (s *Server) putNode(ctx context.Context, n *Node) error {
-	defer s.listLocks.lock("node:" + n.Href)()
+	ctx, h, err := s.res.reserve(ctx, rkey{classNode, n.Href})
+	if err != nil {
+		return err
+	}
+	defer h.release()
 	if st := eventStatus(n.Value); st != nil {
 		cancel := cancelled(st.CurrentStatus)
 		if old, err := s.store.Get(ctx, n.Href); err == nil && !cancel {
@@ -402,7 +410,11 @@ func (s *Server) changed(ctx context.Context, href string, node *Node, deleted b
 // when randomized, so that clients end an active event after a random
 // delay.
 func (a *Admin) CancelEvent(ctx context.Context, href string, randomized bool) error {
-	defer a.s.listLocks.lock("node:" + href)()
+	ctx, h, err := a.s.res.reserve(ctx, rkey{classNode, href})
+	if err != nil {
+		return err
+	}
+	defer h.release()
 	n, err := a.s.store.Get(ctx, href)
 	if err != nil {
 		return err
@@ -504,7 +516,9 @@ func (s *Server) createResponse(ctx context.Context, r *Request) (string, error)
 	if !s.acts(r.Principal, lfdi.String()) {
 		return "", httpError(http.StatusForbidden, "a Response of device %s", lfdi)
 	}
-	href, created, err := s.storeResponse(ctx, r, resp, lfdi.String())
+	var l later
+	href, created, err := s.storeResponse(ctx, r, resp, lfdi.String(), &l)
+	l.flush()
 	if err != nil {
 		return "", err
 	}
@@ -520,8 +534,12 @@ func (s *Server) createResponse(ctx context.Context, r *Request) (string, error)
 
 // storeResponse stores a Response in its list unless the list has it, and
 // returns its href and whether it is new.
-func (s *Server) storeResponse(ctx context.Context, r *Request, resp *ieee20305.Response, owner string) (string, bool, error) {
-	defer s.listLocks.lock(r.Node.Href)()
+func (s *Server) storeResponse(ctx context.Context, r *Request, resp *ieee20305.Response, owner string, l *later) (string, bool, error) {
+	ctx, h, err := s.res.reserve(ctx, rkey{classList, r.Node.Href})
+	if err != nil {
+		return "", false, err
+	}
+	defer h.release()
 	members, err := s.store.Members(ctx, r.Node.Href)
 	if err != nil {
 		return "", false, err
@@ -533,7 +551,7 @@ func (s *Server) storeResponse(ctx context.Context, r *Request, resp *ieee20305.
 	}
 	href, err := s.createItem(ctx, r.Node, r.Doc, owner, counts(r))
 	if err == nil {
-		s.trim(ctx, r.Node, owner)
+		s.trim(ctx, r.Node, owner, l)
 	}
 	return href, err == nil, err
 }

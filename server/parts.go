@@ -4,6 +4,8 @@ package server
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"path"
 	"strings"
 )
@@ -100,7 +102,12 @@ func (s *Server) createItem(ctx context.Context, list *Node, v any, owner string
 	resource := itemResource(list.Resource)
 	if capped && owner != "" {
 		budget := s.budgetOf(owner)
-		defer s.lockBudget(budget)()
+		hctx, h, err := s.reserveBudget(ctx, budget)
+		if err != nil {
+			return "", err
+		}
+		defer h.release()
+		ctx = hctx
 		if err := s.room(ctx, budget, 1+s.partCount(list.Resource)); err != nil {
 			return "", err
 		}
@@ -115,16 +122,29 @@ func (s *Server) createItem(ctx context.Context, list *Node, v any, owner string
 	}
 	setHref(v, href)
 	n := &Node{Href: href, Resource: resource, Value: v, Owner: owner, Parent: list.Href, Modified: s.clock()}
-	if err := s.store.Put(ctx, n); err != nil {
-		return "", err
-	}
-	for _, p := range parts {
-		if err := s.store.Put(ctx, p); err != nil {
-			return "", err
+	if err := s.storeItem(ctx, list.Href, n, parts); err != nil {
+		// What the store may have made of it goes (its parts with it).
+		if derr := s.store.Delete(ctx, href); derr != nil && !errors.Is(derr, ErrNoNode) {
+			return "", fmt.Errorf("%w; deleting what was stored of %s: %w (%w)", err, href, derr, errUnfinished)
 		}
-	}
-	if err := s.store.AddMember(ctx, list.Href, href); err != nil {
 		return "", err
 	}
 	return href, nil
+}
+
+// errUnfinished is matched by the error of a change that failed and that
+// the server could not undo: the store may hold part of it.
+var errUnfinished = errors.New("server: the change may be partly stored")
+
+// storeItem stores the item n of the list at list, with its parts.
+func (s *Server) storeItem(ctx context.Context, list string, n *Node, parts []*Node) error {
+	if err := s.store.Put(ctx, n); err != nil {
+		return err
+	}
+	for _, p := range parts {
+		if err := s.store.Put(ctx, p); err != nil {
+			return err
+		}
+	}
+	return s.store.AddMember(ctx, list, n.Href)
 }
