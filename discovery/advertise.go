@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	ieee20305 "github.com/otfabric/go-ieee20305"
@@ -62,8 +63,27 @@ type Advertisement struct {
 	svc     Service
 	records []dnsmsg.Resource
 
-	mu     sync.Mutex // serialises sends with closing
-	closed bool
+	// mu orders the packets queued for the sender with closing: after
+	// Close sets closed, nothing is queued but the goodbyes. No lock is
+	// held while the transport writes.
+	mu       sync.Mutex
+	closed   bool
+	announce []byte // an announcement for the sender, or nil
+	// announcement is the announcement of the records, encoded.
+	announcement []byte
+	bye          []byte // the goodbyes for the sender, or nil
+	wake         chan struct{}
+	answers      chan outgoing
+	dropped      atomic.Uint64
+
+	// The sender writes every packet after the first announcement
+	// (sender). byeSent is closed once the goodbyes were written, or
+	// failed, with byeErr; gone once Close gave up waiting for them and
+	// closed the transport. live counts the senders running.
+	byeSent chan struct{}
+	byeErr  error
+	gone    chan struct{}
+	live    atomic.Int32
 
 	closing   chan struct{}
 	done      chan struct{}
@@ -71,6 +91,22 @@ type Advertisement struct {
 	closeOnce sync.Once
 	err       error
 }
+
+// outgoing is an answer queued for the sender.
+type outgoing struct {
+	data []byte
+	dst  netip.AddrPort
+}
+
+// answerQueue is the number of answers that wait for the transport. An
+// answer to a query that finds the queue full is dropped and counted
+// (DroppedAnswers): multicast DNS answers are best effort, and the
+// querier asks again.
+const answerQueue = 32
+
+// goodbyeWait is the most Close waits for the goodbyes to be written, a
+// variable so that tests can shorten it.
+var goodbyeWait = time.Second
 
 // Advertise announces s as an IEEE 2030.5 server with multicast DNS: it
 // sends two announcements a second apart, answers the queries that match
@@ -83,6 +119,13 @@ type Advertisement struct {
 // the interfaces (see AdvertiseOptions.Interface). The service is
 // announced under ServiceType and each of its Subtypes. Advertise does
 // not probe for name conflicts (RFC 6762, section 8).
+//
+// Advertise writes the first announcement itself, and returns its error.
+// After that one goroutine of the advertisement writes every packet, in
+// order, with no lock held: a WritePacket that blocks holds the packets
+// after it, never the reading of queries or Close. Answers wait for it
+// in a queue of answerQueue (32); one that finds the queue full is
+// dropped and counted (DroppedAnswers).
 func Advertise(ctx context.Context, s Service, o AdvertiseOptions) (*Advertisement, error) {
 	s, err := completeService(s, o.Interface)
 	if err != nil {
@@ -99,19 +142,26 @@ func Advertise(ctx context.Context, s Service, o AdvertiseOptions) (*Advertiseme
 		log:     callback.Guard(ieee20305.ComponentLogger(o.Logger, "discovery")),
 		svc:     s,
 		records: records(s),
+		wake:    make(chan struct{}, 1),
+		answers: make(chan outgoing, answerQueue),
+		byeSent: make(chan struct{}),
+		gone:    make(chan struct{}),
 		closing: make(chan struct{}),
 		done:    make(chan struct{}),
 	}
-	if err := a.announce(); err != nil {
+	a.announcement, err = (&dnsmsg.Message{Header: responseHeader, Answers: a.records}).Encode()
+	if err == nil {
+		err = a.write(a.announcement, netip.AddrPort{})
+	}
+	if err != nil {
 		_ = t.Close()
 		return nil, err
 	}
+	a.startSender()
 	a.wg.Go(func() {
 		select {
 		case <-time.After(announceInterval):
-			if err := a.announce(); err != nil {
-				a.log.Warnf("announcing %s again: %v", a.svc.Instance, err)
-			}
+			a.queueAnnouncement()
 		case <-a.closing:
 		}
 	})
@@ -133,47 +183,184 @@ func (a *Advertisement) Service() Service { return a.svc }
 // answering queries and closes the transport. It returns the error of
 // sending the goodbyes or closing the transport, the same on every call:
 // it may be called more than once, and from several goroutines at once.
+//
+// The goodbyes are written after the packets queued before them. Close
+// waits for them for at most one second: when the transport has not
+// written them by then (a WritePacket that blocks), Close closes the
+// transport all the same and its error matches ieee20305.ErrTimeout. The
+// goroutine still in WritePacket is not waited for: AbandonedCallbacks
+// counts it until it returns, and it writes nothing more. Since v0.13.0;
+// before, Close waited for every WritePacket in progress and for the
+// goodbyes without a bound.
 func (a *Advertisement) Close() error {
 	a.closeOnce.Do(func() {
 		close(a.closing)
 		a.wg.Wait()
-		a.mu.Lock()
 		bye := make([]dnsmsg.Resource, len(a.records))
 		for i, r := range a.records {
 			r.TTL = 0
 			bye[i] = r
 		}
-		err := a.sendLocked(&dnsmsg.Message{Header: responseHeader, Answers: bye}, netip.AddrPort{})
+		data, err := (&dnsmsg.Message{Header: responseHeader, Answers: bye}).Encode()
+		a.mu.Lock()
 		a.closed = true
+		a.bye = data
 		a.mu.Unlock()
+		if err == nil {
+			a.signal()
+			timer := time.NewTimer(goodbyeWait)
+			select {
+			case <-a.byeSent:
+				err = a.byeErr
+			case <-timer.C:
+				err = fmt.Errorf("%w: discovery: the goodbyes were not written within %v", ieee20305.ErrTimeout, goodbyeWait)
+			}
+			timer.Stop()
+		}
+		close(a.gone)
 		a.err = errors.Join(err, a.t.Close())
 		<-a.done
 	})
 	return a.err
 }
 
-var responseHeader = dnsmsg.Header{Response: true, Authoritative: true}
-
-func (a *Advertisement) announce() error {
-	return a.send(&dnsmsg.Message{Header: responseHeader, Answers: a.records}, netip.AddrPort{})
+// AbandonedCallbacks returns, once Close has returned, the goroutines of
+// the advertisement still in the transport's WritePacket: Close did not
+// wait for them. Zero before Close and once they have returned. Since
+// v0.13.0.
+func (a *Advertisement) AbandonedCallbacks() int {
+	select {
+	case <-a.gone:
+		return int(a.live.Load())
+	default:
+		return 0
+	}
 }
 
-func (a *Advertisement) send(m *dnsmsg.Message, dst netip.AddrPort) error {
+// DroppedAnswers returns the answers to queries that were dropped because
+// answerQueue (32) answers already waited for the transport. Since v0.13.0.
+func (a *Advertisement) DroppedAnswers() uint64 { return a.dropped.Load() }
+
+var responseHeader = dnsmsg.Header{Response: true, Authoritative: true}
+
+// queueAnnouncement queues the announcement of the records (as Advertise
+// encoded it) for the sender. It runs before Close sets closed: Close
+// waits for the goroutine that calls it.
+func (a *Advertisement) queueAnnouncement() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.announce = a.announcement
+	a.signal()
+}
+
+// queueAnswer queues the answer m to dst for the sender, or drops and
+// counts it when the queue is full; none after Close.
+func (a *Advertisement) queueAnswer(m *dnsmsg.Message, dst netip.AddrPort) {
+	data, err := m.Encode()
+	if err != nil {
+		a.log.Warnf("answering %v: %v", dst, err)
+		return
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.closed {
-		return errClosed
+		return
 	}
-	return a.sendLocked(m, dst)
+	select {
+	case a.answers <- outgoing{data, dst}:
+	default:
+		a.dropped.Add(1)
+	}
 }
 
-func (a *Advertisement) sendLocked(m *dnsmsg.Message, dst netip.AddrPort) error {
-	data, err := m.Encode()
-	if err != nil {
-		return err
+// signal wakes the sender for an announcement or the goodbyes.
+func (a *Advertisement) signal() {
+	select {
+	case a.wake <- struct{}{}:
+	default:
 	}
+}
+
+// write writes data to dst with the transport, and returns a panic of
+// WritePacket as its error.
+func (a *Advertisement) write(data []byte, dst netip.AddrPort) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = callback.Recovered("PacketTransport.WritePacket", r)
+		}
+	}()
 	return a.t.WritePacket(data, dst)
 }
+
+// startSender starts a sender, counted in live.
+func (a *Advertisement) startSender() {
+	a.live.Add(1)
+	go a.sender()
+}
+
+// sender writes the packets queued for the transport, one at a time and
+// in order, until it has written the goodbyes, or Close has given up on
+// them. A WritePacket that ends the goroutine (runtime.Goexit) is logged;
+// the sender goes on on a new goroutine, or, when that was the goodbyes,
+// Close gets the failure.
+func (a *Advertisement) sender() {
+	returned, byeing := false, false
+	defer func() {
+		if returned {
+			return
+		}
+		a.log.Errorf("the transport's WritePacket did not return normally (runtime.Goexit): the advertisement goes on")
+		if byeing {
+			a.finishBye(errWriteExited)
+			return
+		}
+		a.startSender()
+		a.live.Add(-1)
+	}()
+	for {
+		select {
+		case <-a.gone:
+			returned = true
+			a.live.Add(-1)
+			return
+		default:
+		}
+		select {
+		case <-a.wake:
+			a.mu.Lock()
+			announce, bye := a.announce, a.bye
+			a.announce = nil
+			a.mu.Unlock()
+			if announce != nil {
+				if err := a.write(announce, netip.AddrPort{}); err != nil {
+					a.log.Warnf("announcing %s again: %v", a.svc.Instance, err)
+				}
+			}
+			if bye != nil {
+				byeing = true
+				err := a.write(bye, netip.AddrPort{})
+				returned = true
+				a.finishBye(err)
+				return
+			}
+		case p := <-a.answers:
+			if err := a.write(p.data, p.dst); err != nil {
+				a.log.Warnf("answering %v: %v", p.dst, err)
+			}
+		}
+	}
+}
+
+// finishBye ends the sender that wrote the goodbyes, with their error.
+func (a *Advertisement) finishBye(err error) {
+	a.byeErr = err
+	a.live.Add(-1)
+	close(a.byeSent)
+}
+
+// errWriteExited is the error of goodbyes whose WritePacket ended its
+// goroutine.
+var errWriteExited = errors.New("discovery: the transport's WritePacket ended its goroutine (runtime.Goexit)")
 
 func (a *Advertisement) serve() {
 	defer close(a.done)
@@ -183,9 +370,7 @@ func (a *Advertisement) serve() {
 			return
 		}
 		if m, dst, ok := a.respond(data, src); ok {
-			if err := a.send(m, dst); err != nil {
-				a.log.Warnf("answering %v: %v", dst, err)
-			}
+			a.queueAnswer(m, dst)
 		}
 	}
 }

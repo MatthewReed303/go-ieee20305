@@ -6,6 +6,64 @@ ends it, is the release's notes. Before v1.0.0 a minor release may change the
 API. From v0.5.0 the nested module tlsccm is released on its own, with its
 notes in [tlsccm/RELEASE.md](tlsccm/RELEASE.md).
 
+## v0.13.0
+
+**Date:** 2026-12-04
+**Previous release:** v0.12.0
+
+### Summary
+
+A `discovery.Advertisement` writes its packets on one goroutine of its
+own, with no lock held while the transport writes: a `WritePacket` that
+blocks no longer holds the reading of queries or `Close`. `Close` waits
+for the goodbyes one second at most. Two API additions; one behaviour
+changes, under Breaking. The policy pin stays at 1.7.
+
+Findings of the policy 1.8 review (`audit/reviews/policy-1.8/go-ieee20305.md`
+in otfabric/engineering):
+
+- **Closed:** SEP-9: `discovery.Advertisement` wrote through the `PacketTransport` under its lock, which the reading of queries and `Close` waited for.
+- **Open:** SEP-4: the `Store` and the `Logger` still run under the registration lock and the locks of lists and nodes, and a `Store` call that times out is not treated as uncertain (C9).
+
+### Breaking
+
+No API change is incompatible (gorelease against v0.12.0: compatible additions). One behaviour changes:
+
+- discovery: **`Advertisement.Close` waits for the goodbyes one second at most.** Before, it waited without a bound for a `WritePacket` in progress and then for the goodbyes, under the advertisement's lock.
+
+  Now the goodbyes are written after the packets queued before them. When the transport has not written them within one second, `Close` closes the transport all the same and returns an error that matches `ieee20305.ErrTimeout`.
+
+  What may still run after `Close` returns: the goroutine in that `WritePacket`, until it returns; it writes nothing more.
+
+  How to detect it: `Advertisement.AbandonedCallbacks` counts it, and is 0 once it has returned.
+
+  Who notices: an application whose `PacketTransport` blocks in `WritePacket` for a second or more at `Close`, or that treats any error of `Close` as fatal. The `PacketTransport` of `NewMulticastTransport` writes UDP and does not block.
+
+  Answers to queries now wait for the transport in a queue of 32; an answer that finds the queue full is dropped and counted (`Advertisement.DroppedAnswers`), as multicast DNS answers are best effort and the querier asks again. Before, the reading of queries waited for each answer's write.
+
+### Added
+
+- discovery: `Advertisement.AbandonedCallbacks`, `Advertisement.DroppedAnswers`.
+
+### Fixed
+
+- discovery: a `WritePacket` that panics fails its packet, which is logged, and the advertisement goes on; one that ends its goroutine is logged at Error level, and the advertisement goes on on a new goroutine. Before, either ended the goroutine that read the queries or the one that announced.
+
+### Documentation
+
+- ARCHITECTURE.md ("Application code"), API.md, OBSERVABILITY.md, TESTING.md (C1 to C12 of `discovery`).
+
+### Tests
+
+Each test runs in a `testing/synctest` bubble over the in-memory bus, and fails when the advertisement writes answers under its lock and `Close` writes the goodbyes itself, as v0.12.0 did:
+
+- C1: `TestAHeldWriteHoldsNoQuery`: with a write held, 37 further queries are read, 32 answers wait and 5 are dropped and counted. On the old behaviour, 37 queries stay unread.
+- C11: `TestCloseWithAHeldWriteIsBounded`: `Close` returns after one second with `ErrTimeout`, counts the held writer, and nothing is written after it. On the old behaviour, `Close` does not return.
+- C4: `TestCloseFromWritePacket`: a `WritePacket` that calls `Close`. On the old behaviour, `Close` does not return.
+- C10: `TestAFailingWritePacket` (panic, `runtime.Goexit`, also on the goodbyes).
+
+---
+
 ## v0.12.0
 
 **Date:** 2026-12-04

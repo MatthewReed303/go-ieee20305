@@ -159,6 +159,13 @@ mutex run on real time, with bounded waits for the failure only.
 | C11 Shutdown while abandoned | `TestCloseAbandonsHeldApplicationCode` (`AbandonedCallbacks` 1, then 0), `TestServerCloseDoesNotWaitForMetrics`, `TestEventMetricsIsQueuedOutsideApplicationCode`, `TestHostileReceiverAtClose`, `TestNotificationSlotWaitBounded`, `TestAcquireAfterClose`, `TestCloseWithSlowReceiversHeld` | `TestCloseAbandonsAHeldHandler`, `TestRunDoesNotWaitForHeldReadings`, `TestRunEndsTheMeteringWhileItSleeps`, `TestCloseDoesNotWaitForHandler` | n/a: no Close |
 | C12 Nothing configured | `TestServeHTTP_AllocationBudgetUnset` | n/a: the agent needs its handlers | `TestNotificationHandler_AllocationBudgetUnset` |
 
+`discovery` (the `PacketTransport` of an advertisement): C1
+`TestAHeldWriteHoldsNoQuery`, C4 `TestCloseFromWritePacket`, C10
+`TestAFailingWritePacket`, C11 `TestCloseWithAHeldWriteIsBounded`; C2,
+C3, C5 to C9 and C12 are n/a: the transport has no API of the
+advertisement to call but `Close`, no reservation, no late result, no
+observer, no store, and nothing optional.
+
 `tlsccm` (C1, C5, C6 for its handshakes and its `Logger`):
 `TestListenerPendingHandshakeBound`, `TestLogLaneDrops` and the share
 tests of L12.
