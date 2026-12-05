@@ -45,7 +45,7 @@ func (c *counter) get() (live, inApp, starts int) {
 
 // The calls run in order on the lane's goroutine; a call that finds Size
 // calls queued is dropped and counted; Close runs those queued and ends
-// the goroutine; Do after Close drops without counting.
+// the goroutine; Do after Close drops and counts.
 func TestOrderDropAndClose(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := &counter{}
@@ -70,8 +70,8 @@ func TestOrderDropAndClose(t *testing.T) {
 		if l.Do(func() {}) {
 			t.Error("Do after Close queued a call")
 		}
-		if n := l.Dropped(); n != 2 {
-			t.Errorf("Dropped after Close = %d, want 2", n)
+		if n := l.Dropped(); n != 3 {
+			t.Errorf("Dropped after a call dropped after Close = %d, want 3", n)
 		}
 		close(open)
 		<-l.done

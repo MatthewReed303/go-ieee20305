@@ -95,7 +95,7 @@ func TestABlockedEventMetricsHoldsNoStatusWrite(t *testing.T) {
 
 // C1 and C6. A status write held in the Store holds its event only: the
 // transitions of the other events are written meanwhile. After
-// statusWriteWait it is counted, and its slot freed; once it returns, its
+// statusWriteWait it is counted, and keeps its slot; once it returns, its
 // event is written.
 func TestAHeldStatusWriteHoldsOnlyItsEvent(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

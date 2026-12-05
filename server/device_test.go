@@ -214,7 +214,7 @@ func TestConcurrentRegistration(t *testing.T) {
 }
 
 func TestAggregator(t *testing.T) {
-	h := newHarness(t, server.Config{}, "agg", "agg2", "dev", "other")
+	h := newHarness(t, server.Config{AggregatorFirstClaim: true}, "agg", "agg2", "dev", "other")
 	ctx := context.Background()
 	a := h.srv.Admin()
 	for _, n := range []string{"agg", "agg2"} {

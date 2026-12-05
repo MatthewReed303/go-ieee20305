@@ -206,3 +206,37 @@ func TestStates(t *testing.T) {
 		t.Error("ignored")
 	}
 }
+
+// The goroutines the runtime starts to run cleanups are not the tests':
+// one that runs a cleanup of package unique, or of a cache of crypto, is
+// in the dump and is not reported. Before v0.17.0 it was, and a test
+// failed when a cleanup ran during its check.
+func TestRuntimeCleanupsAreNotLeaks(t *testing.T) {
+	for name, stack := range map[string]string{
+		"unique": "goroutine 51 [runnable]:\n" +
+			"unique.(*canonMap[...]).cleanup(0x0?, 0x0?)\n\t/go/src/unique/canonmap.go:257 +0x58\n" +
+			"unique.Make[...].func1()\n\t/go/src/unique/handle.go:63 +0x2c\n" +
+			"runtime.runCleanups()\n\t/go/src/runtime/mcleanup.go:744 +0x1a0\n" +
+			"created by runtime.(*cleanupQueue).createGs in goroutine 1\n\t/go/src/runtime/mcleanup.go:672 +0x9c",
+		"crypto": "goroutine 77 [running]:\n" +
+			"crypto/internal/fips140cache.(*Cache[...]).Get.func1()\n\t/go/src/crypto/internal/fips140cache/cache.go:58 +0x30\n" +
+			"runtime.runCleanups()\n\t/go/src/runtime/mcleanup.go:744 +0x1a0\n" +
+			"created by runtime.(*cleanupQueue).createGs in goroutine 12\n\t/go/src/runtime/mcleanup.go:672 +0x9c",
+		"finalizer": "goroutine 5 [running]:\n" +
+			"os.(*file).close(0x0?)\n\t/go/src/os/file_unix.go:300 +0x30\n" +
+			"runtime.runfinq()\n\t/go/src/runtime/mfinal.go:255 +0x1a0\n" +
+			"created by runtime.createfing in goroutine 1\n\t/go/src/runtime/mfinal.go:170 +0x40",
+	} {
+		if !ignored(Goroutine{ID: 51, State: "runnable", Stack: stack}) {
+			t.Errorf("%s: a goroutine of the runtime that runs a cleanup is reported", name)
+		}
+	}
+	// A goroutine a test started is reported, whatever it runs.
+	own := "goroutine 60 [chan receive]:\n" +
+		"runtime.gopark(0x0?, 0x0?, 0x0?, 0x0?, 0x0?)\n\t/go/src/runtime/proc.go:435 +0xc8\n" +
+		"pkg.f()\n\t/x/f.go:12 +0x30\n" +
+		"created by pkg.TestG in goroutine 7\n\t/x/f_test.go:20 +0x40"
+	if ignored(Goroutine{ID: 60, State: "chan receive", Stack: own}) {
+		t.Error("a goroutine a test started is ignored")
+	}
+}

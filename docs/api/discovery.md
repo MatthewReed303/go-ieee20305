@@ -93,7 +93,15 @@ Browsing goes on until ctx is done; then the channel is closed. The queries afte
 func BrowseAbandonedCallbacks() int
 ```
 
-BrowseAbandonedCallbacks returns the goroutines of the browsing of every Browse whose context is done and whose channel is closed that are still in the code of its transport (ReadPacket, WritePacket or Close): they end when it returns, and write nothing more. Since v0.14.0.
+BrowseAbandonedCallbacks returns the goroutines of the browsing of every Browse whose context is done and whose channel is closed that are still in the code of its transport (ReadPacket, WritePacket or Close), or, since v0.17.0, in its Logger: they end when it returns, and write nothing more. Since v0.14.0.
+
+### func BrowseDroppedLogRecords
+
+```go
+func BrowseDroppedLogRecords() uint64
+```
+
+BrowseDroppedLogRecords returns the log records of every Browse dropped because browseLogQueue (16) records already waited for its Logger, or because its browsing had ended. Since v0.17.0.
 
 ## Types
 
@@ -198,7 +206,7 @@ DroppedAnswers returns the answers to queries that were dropped because answerQu
 func (a *Advertisement) DroppedLogRecords() uint64
 ```
 
-DroppedLogRecords returns the log records dropped because logQueue (16) records already waited for the Logger. Since v0.15.0.
+DroppedLogRecords returns the log records dropped because logQueue (16) records already waited for the Logger, or because the advertisement was closed (since v0.17.0). Since v0.15.0.
 
 #### func (Advertisement) Service
 
@@ -238,7 +246,14 @@ type BrowseOptions struct {
 	// (RFC 6762, section 5.4).
 	Unicast bool
 	// Logger receives the browser's log (see ieee20305.Logger), such as
-	// queries that cannot be sent; none when nil.
+	// queries that cannot be sent; none when nil. It runs on a goroutine
+	// of its own: browseLogQueue (16) records wait for it, and a record
+	// that finds them all waiting is dropped and counted
+	// (BrowseDroppedLogRecords). When the browsing ends, the Logger gets
+	// the records that wait for it, and BrowseAbandonedCallbacks counts
+	// its goroutine while it is in the Logger. Since v0.17.0; before, the
+	// Logger ran on the goroutines that read the responses, deliver and
+	// write the queries, and one that blocked held them.
 	Logger ieee20305.Logger
 }
 ```

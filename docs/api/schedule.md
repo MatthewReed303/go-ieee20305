@@ -200,8 +200,21 @@ type Options struct {
 	// events, as a client does. A server leaves it off.
 	Randomize bool
 	// Conflicts reports whether two events compete for the same thing,
-	// so that one can supersede the other. When nil, all events
-	// conflict. See DERConflicts and DRLCConflicts.
+	// so that one can supersede the other: a is the event of higher
+	// precedence. When nil, all events conflict. See DERConflicts and
+	// DRLCConflicts.
+	//
+	// The Scheduler calls it with no lock of its own held, on the
+	// goroutine of Upsert or UpsertAll, for each pair of an event they
+	// add or change and a live event whose interval overlaps it, once
+	// per pair and change; resolving the events (on the timer, and in
+	// the other methods) uses the answers kept, and calls it no more.
+	// Its answer for two events must not change while they do not.
+	// Conflicts may call the methods of the Scheduler: a call made
+	// meanwhile is not held up by it, and an Upsert whose answers a
+	// concurrent change made stale asks again for the pairs that change
+	// made new. Before v0.17.0 the Scheduler called it with its lock
+	// held, each time it resolved the events.
 	Conflicts func(a, b Event) bool
 	// NoConflicts says that no two events conflict, so that none
 	// supersedes another, as on a server: Conflicts is not called. Events
@@ -240,6 +253,8 @@ type Scheduler struct {
 
 	// reads numbers the reads of the Clock: each method reads Now before
 	// it takes mu (see now).
+
+	// asked counts the calls of Conflicts, for the tests.
 
 	// timer is the Stopper of the timer set for timerAt, once AfterFunc
 	// returned it; timerAt is zero when no timer is set or being set.
@@ -294,7 +309,15 @@ Cancel cancels the event mrid, as the server does with the status Cancelled, or 
 func (s *Scheduler) Close()
 ```
 
-Close stops the Scheduler: it ends every subscription, dropping the transitions not yet read, and waits for their goroutines to finish. Afterwards Upsert, Cancel and Remove do nothing. Close may be called more than once, and from several goroutines at once.
+Close stops the Scheduler: it ends every subscription, dropping the transitions not yet read, which it counts (Stats.Dropped), and waits for their goroutines to finish. Afterwards Upsert, Cancel and Remove do nothing. Drain first lets the subscribers take what is queued. Close may be called more than once, and from several goroutines at once.
+
+#### func (Scheduler) Drain
+
+```go
+func (s *Scheduler) Drain(ctx context.Context) error
+```
+
+Drain stops the scheduling, as Close does: afterwards Upsert, Cancel and Remove do nothing, the timer is stopped, and no transition is added. It keeps the subscriptions, and waits until each subscriber has taken the transitions queued for it, or until ctx ends, whose error it returns. Close then ends the subscriptions, and counts what they had not taken (Stats.Dropped). Drain calls no code of the application, and may be called more than once, and from several goroutines at once. Since v0.17.0.
 
 #### func (Scheduler) Events
 
@@ -400,7 +423,9 @@ type Stats struct {
 	Refused uint64
 	// Coalesced counts the transitions a full subscriber queue left out
 	// because a later transition of the same event followed them, and
-	// Dropped those it left out to make room otherwise (the oldest).
+	// Dropped those it left out to make room otherwise (the oldest), and
+	// those Close discarded: queued for a subscriber, or taken for it and
+	// not delivered. Before v0.17.0 Close did not count them.
 	Coalesced, Dropped uint64
 }
 ```

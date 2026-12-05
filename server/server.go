@@ -18,6 +18,7 @@ import (
 
 	ieee20305 "github.com/otfabric/go-ieee20305"
 	"github.com/otfabric/go-ieee20305/internal/callback"
+	"github.com/otfabric/go-ieee20305/internal/clocks"
 	"github.com/otfabric/go-ieee20305/internal/track"
 	"github.com/otfabric/go-ieee20305/schedule"
 )
@@ -96,12 +97,29 @@ type Config struct {
 	// EndDeviceList. The server creates its resources, without a
 	// Registration until Admin.Register.
 	InBandRegistration bool
-	// AssignedDevicesOnly lets an aggregator register (post the EndDevice
-	// of) only the devices the operator assigned it with
-	// DeviceSpec.ManagedBy. By default an aggregator also registers devices
-	// the server was not given, which it then manages, as aggregators of
-	// CSIP-AUS do for their sites; it never registers a device the
-	// operator gave the server without assigning it to that aggregator.
+	// AggregatorFirstClaim lets an aggregator register (post the EndDevice
+	// of) a device the server was not given (Admin.ProvisionDevice), which
+	// it then manages: the first aggregator to claim an LFDI gets it, as
+	// aggregators of CSIP-AUS enrol the devices of their sites. By default
+	// an aggregator registers only the devices the operator assigned it
+	// (DeviceSpec.ManagedBy), and never, with or without this option, a
+	// device the operator gave the server without assigning it to that
+	// aggregator. Since v0.17.0; before, first claim was the default.
+	//
+	// WARNING: with AggregatorFirstClaim, an aggregator takes any LFDI the
+	// operator has not provisioned yet: it registers, and from then on
+	// acts for, a device it does not manage, which neither the device nor
+	// another aggregator can then take back, up to MaxManagedDevices of
+	// them. Enable it only for aggregators that every party trusts to
+	// claim only the devices of their own sites, and provision the devices
+	// of other parties before they connect.
+	AggregatorFirstClaim bool
+	// AssignedDevicesOnly lets an aggregator register only the devices the
+	// operator assigned it (DeviceSpec.ManagedBy), which is the default
+	// since v0.17.0: set, it overrides AggregatorFirstClaim.
+	//
+	// Deprecated: aggregators register only the devices assigned to them
+	// unless AggregatorFirstClaim.
 	AssignedDevicesOnly bool
 	// ClientLists names, by WADL resource ID, lists of every client that
 	// clients may post to, besides MirrorUsagePointList and ResponseList.
@@ -162,7 +180,16 @@ type Config struct {
 	// have failed for this long: 24 hours when zero.
 	NotificationCancelAfter time.Duration
 	// EventClock is the clock of the lifecycle of events (when they become
-	// active): Clock, with timers of the operating system, when nil.
+	// active): Clock when nil.
+	//
+	// The server reads Clock, or EventClock's Now, on the goroutines of
+	// requests and of status writes, never on the timer of its events,
+	// which serves every device: between two readings it keeps the time of
+	// the events by the operating system's clock, corrected by the last
+	// reading, with timers of the operating system. EventClock's AfterFunc
+	// is not called. Before v0.17.0 the timer of the events read the
+	// clock, and called EventClock's AfterFunc, and every event of every
+	// device stayed in its state while a reading blocked.
 	EventClock schedule.Clock
 	// OnResponse, when set, is called with each new Response a client
 	// posts, and its href: once the server stored it, before it answers
@@ -193,8 +220,8 @@ type Config struct {
 	// raise it for an aggregator whose devices need more.
 	MaxDeviceResources int
 	// MaxManagedDevices caps the devices one aggregator registers that the
-	// server was not given (Admin.ProvisionDevice), which it may unless
-	// AssignedDevicesOnly: a registration beyond it is refused with 403,
+	// server was not given (Admin.ProvisionDevice), which it may with
+	// AggregatorFirstClaim: a registration beyond it is refused with 403,
 	// as a request beyond MaxDeviceResources is, and counted
 	// (Stats.RefusedResources). The devices the operator assigned the
 	// aggregator (DeviceSpec.ManagedBy) do not count. 1000 when zero; no
@@ -207,9 +234,10 @@ type Config struct {
 	// any Node. After a restart, a device the aggregator registered is
 	// still its own, and counts against both caps. A device whose
 	// EndDevice the server finds without a record, as in a store of
-	// v0.10.0 and before, creates no resources until the operator
+	// v0.10.0 and before, creates no resources and is sent no
+	// notifications (Stats.WithheldNotifications) until the operator
 	// provisions it (Admin.ProvisionDevice) or it posts its EndDevice
-	// itself; such devices share one share of the notification workers.
+	// itself.
 	MaxManagedDevices int
 	// EventRetention is how long after its end the server keeps an event in
 	// its scheduler (not in its store): 24 hours when zero.
@@ -254,10 +282,16 @@ type Config struct {
 // client certificates (security.ServerTLSConfig). It is safe for concurrent
 // use.
 type Server struct {
-	cfg       Config
-	profile   *Profile
-	store     Store
-	clock     func() time.Time
+	cfg     Config
+	profile *Profile
+	store   Store
+	clock   func() time.Time
+	// eventTime is the clock of the scheduler of the events: the
+	// operating system's, corrected by the last reading of Clock (or of
+	// EventClock), which the goroutines of requests and status writes
+	// take. Neither the scheduler's timer nor any other goroutine shared
+	// by the devices reads the clock of the application.
+	eventTime clocks.Offset
 	log       ieee20305.Logger
 	resources map[string]ieee20305.ResourceSpec
 	hooks     map[string]Hooks
@@ -273,7 +307,10 @@ type Server struct {
 	// aggregator and then of the device: those of devices whose
 	// deviceInfo.ManagedBy is set (setDeviceLocked).
 	managed map[string]map[string]struct{}
-	closed  bool
+	// closing is set when Close starts its drain, closed when it ends;
+	// drainOnce makes the first Close drain, and the others wait for it.
+	closing, closed bool
+	drainOnce       sync.Once
 
 	// res are the reservations of the domains of changes (reserve.go):
 	// of a device's registration, so that a device that posts its
@@ -322,20 +359,40 @@ type Stats struct {
 	NotificationSlotTimeouts uint64
 	// DroppedEventTransitions counts the transitions of events whose status
 	// the server wrote that EventMetrics was not told of: it had not taken
-	// the 256 before them yet. Since v0.12.0.
+	// the 256 before them yet, or the server closed first (since v0.17.0:
+	// those still queued when the drain of Close ended, and those written
+	// after it). Since v0.12.0.
 	DroppedEventTransitions uint64
 	// EventStatusWriteTimeouts counts the writes of the status of an event
 	// that did not finish within 30 s: the reservation of the event stayed
 	// held, or the Store did not return. Each was tried again, unless a
-	// later transition of its event replaced it. Since v0.16.0.
+	// later transition of its event replaced it, or the server closed.
+	// Since v0.16.0.
 	EventStatusWriteTimeouts uint64
+	// DiscardedStatusWrites counts the writes of the status of an event
+	// that Close discarded: still to be written when its drain ended, or
+	// to be tried again after a timeout once the server closed. Since
+	// v0.17.0.
+	DiscardedStatusWrites uint64
+	// WithheldNotifications counts the notifications the server did not
+	// send because the owner of the subscription is a device it has no
+	// record of (see MaxManagedDevices): until the device posts its
+	// EndDevice or the operator provisions it. A cancellation withheld so
+	// deletes its subscription. Since v0.17.0.
+	WithheldNotifications uint64
+	// DiscardedNotifications counts the subscriptions whose notification
+	// Close cut short: one that was to be sent when its drain ended, or
+	// whose delivery was in progress then. Since v0.17.0.
+	DiscardedNotifications uint64
 }
 
 // Stats returns the counters of s.
 func (s *Server) Stats() Stats {
 	return Stats{RefusedResources: s.refused.Load(), TrimmedResources: s.trimmed.Load(),
 		RefusedNotificationURIs: s.uriRefused.Load(), NotificationSlotTimeouts: s.notifier.slotTimeouts.Load(),
-		DroppedEventTransitions: s.events.dropped.Load(), EventStatusWriteTimeouts: s.events.timeouts.Load()}
+		DroppedEventTransitions: s.events.dropped.Load(), EventStatusWriteTimeouts: s.events.timeouts.Load(),
+		DiscardedStatusWrites: s.events.discarded.Load(), DiscardedNotifications: s.notifier.discarded.Load(),
+		WithheldNotifications: s.notifier.withheld.Load()}
 }
 
 // deviceInfo is what the server knows of a device by its LFDI.
@@ -349,8 +406,9 @@ type deviceInfo struct {
 	Provisioned bool
 	// Unrecorded is a device whose EndDevice the server found in its store
 	// without a record of whether an aggregator manages it (recordOf), as
-	// a store of v0.10.0 and before has: it creates no resources until the
-	// operator provisions it, or it posts its EndDevice itself.
+	// a store of v0.10.0 and before has: it creates no resources and is
+	// sent no notifications until the operator provisions it, or it posts
+	// its EndDevice itself.
 	Unrecorded bool
 }
 
@@ -380,6 +438,12 @@ func New(cfg Config) (*Server, error) {
 	}
 	if s.clock == nil {
 		s.clock = time.Now
+	} else if cfg.EventClock == nil {
+		s.clock = func() time.Time {
+			t := cfg.Clock()
+			s.eventTime.Set(t)
+			return t
+		}
 	}
 	s.log = callback.Guard(ieee20305.ComponentLogger(cfg.Logger, "server"))
 	s.metrics = cfg.Metrics
@@ -477,16 +541,28 @@ func (s *Server) bootstrap(ctx context.Context) error {
 	if err := s.loadDevices(ctx); err != nil {
 		return err
 	}
+	if err := s.events.load(ctx); err != nil {
+		return err
+	}
 	return s.notifier.loadSubscriptions(ctx)
 }
 
 // Close stops what the server runs in the background: the delivery of
-// notifications and the writing of the status of events. It ends their
-// contexts, and waits until none of the server's goroutines runs code of
-// the library, which does not block once the server is closed. It does not
-// wait for code of the application: a goroutine of the server that is in
-// it when Close returns is abandoned, and counted by AbandonedCallbacks
-// until it ends. Close returns nil. The handler answers 503 after Close.
+// notifications and the writing of the status of events.
+//
+// It first drains them, for closeDrainWait (1 s) at most: the handler
+// answers 503 from then on, the scheduling of events stops, and the status
+// writes still to be made, EventMetrics and the notifications to be sent
+// get that long to finish. Close then ends their contexts, and counts what
+// it discards: the status writes (Stats.DiscardedStatusWrites), the
+// transitions EventMetrics was not told of (DroppedEventTransitions) and
+// the notifications it cut short (DiscardedNotifications). It waits until
+// none of the server's goroutines runs code of the library, which does not
+// block once the server is closed. It does not wait for code of the
+// application beyond the drain: a goroutine of the server that is in it
+// when Close returns is abandoned, and counted by AbandonedCallbacks until
+// it ends. Close returns nil. Before v0.17.0 Close drained nothing, and
+// counted none of what it discarded.
 //
 // What may still run after Close returns is that application code only,
 // and the server's code on the same goroutine until it ends:
@@ -511,16 +587,34 @@ func (s *Server) bootstrap(ctx context.Context) error {
 // with ErrClosed; Close does not wait for requests (http.Server.Shutdown
 // does).
 //
-// Close may be called more than once, from several goroutines at once, and
-// from code of the application, which it does not wait for. Since v0.12.0
-// Close does not wait for code of the application; before, it waited for
-// every goroutine of the server.
+// Close may be called more than once, from several goroutines at once
+// (the later calls wait for the drain of the first), and from code of the
+// application, which it waits for no longer than the drain. Since v0.12.0
+// Close does not wait for code of the application beyond that; before, it
+// waited for every goroutine of the server.
 func (s *Server) Close() error {
+	s.drainOnce.Do(s.drain)
 	s.mu.Lock()
 	s.closed = true
 	s.mu.Unlock()
 	s.closeBackground()
 	return nil
+}
+
+// closeDrainWait bounds the drain of Close.
+var closeDrainWait = time.Second
+
+// drain is the first part of Close: the handler answers 503 from now on,
+// and the status writes, EventMetrics and the notifications get
+// closeDrainWait to finish what they have to do.
+func (s *Server) drain() {
+	s.mu.Lock()
+	s.closing = true
+	s.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), closeDrainWait)
+	defer cancel()
+	s.events.finish(ctx)
+	s.notifier.finish(ctx)
 }
 
 // closeBackground stops the notifier and the events, and waits until no
@@ -547,6 +641,13 @@ func (s *Server) isClosed() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.closed
+}
+
+// isClosing reports whether Close was called: the handler answers 503.
+func (s *Server) isClosing() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closing || s.closed
 }
 
 // Store returns the store of the server. Changes made through it notify

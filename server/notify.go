@@ -104,6 +104,11 @@ func (w *watchStore) RemoveMember(ctx context.Context, list, member string) erro
 type notifier struct {
 	s      *Server
 	client *http.Client
+	// idle has a token when a worker ends (finish); discarded counts the
+	// notifications close cut short, withheld those not sent to a device
+	// with no record.
+	idle                chan struct{}
+	discarded, withheld atomic.Uint64
 	// sem has a slot for each notification attempt in progress, at most
 	// NotificationWorkers; an owner holds at most share of them at once.
 	sem      chan struct{}
@@ -185,7 +190,8 @@ type subscription struct {
 }
 
 func newNotifier(s *Server) *notifier {
-	n := &notifier{s: s, subs: map[string]*subscription{}, shares: map[string]*ownerShare{}, lists: map[string]*listMembers{}}
+	n := &notifier{s: s, subs: map[string]*subscription{}, shares: map[string]*ownerShare{}, lists: map[string]*listMembers{},
+		idle: make(chan struct{}, 1)}
 	if c := s.cfg.NotificationClient; c != nil {
 		// A copy that follows no redirect: a listener's 307 or 308 would
 		// otherwise send the POST, with the server's certificate, to a
@@ -211,11 +217,49 @@ func newNotifier(s *Server) *notifier {
 
 // close stops the workers: it ends their contexts. It stops under n.mu,
 // so that schedule, which checks n.ctx under n.mu, starts no worker after
-// it. Server.Close waits for the workers that run library code.
+// it. Server.Close waits for the workers that run library code. The
+// notifications it cuts short are counted (discarded).
 func (n *notifier) close() {
 	n.mu.Lock()
+	if n.ctx.Err() == nil {
+		n.discarded.Add(uint64(n.unsent()))
+	}
 	n.stop()
 	n.mu.Unlock()
+}
+
+// unsent returns the subscriptions with a notification to send, or whose
+// delivery is in progress. The caller holds n.mu. A server without a
+// NotificationClient sends none.
+func (n *notifier) unsent() int {
+	if n.client == nil {
+		return 0
+	}
+	k := 0
+	for _, sub := range n.subs {
+		if sub.running || sub.dirty || sub.status != NotificationDefault {
+			k++
+		}
+	}
+	return k
+}
+
+// finish is the drain of Server.Close: it waits, until ctx ends, for the
+// workers to send what they have to.
+func (n *notifier) finish(ctx context.Context) {
+	for {
+		n.mu.Lock()
+		k := n.unsent()
+		n.mu.Unlock()
+		if k == 0 {
+			return
+		}
+		select {
+		case <-n.idle:
+		case <-ctx.Done():
+			return
+		}
+	}
 }
 
 // changed is told of a change of the node at href (n, when it is put), or
@@ -419,6 +463,12 @@ func (n *notifier) schedule(sub *subscription) {
 // not wait for it then, and abandons it.
 func (n *notifier) work(sub *subscription, t *track.Goroutine) {
 	defer t.End()
+	defer func() {
+		select {
+		case n.idle <- struct{}{}:
+		default:
+		}
+	}()
 	returned := false
 	var (
 		kind  string
@@ -442,7 +492,20 @@ func (n *notifier) work(sub *subscription, t *track.Goroutine) {
 			return
 		}
 		sub.dirty = false
+		owner := sub.owner
 		n.mu.Unlock()
+		if n.s.unrecorded(owner) {
+			// No notification to a device the server has no record of,
+			// until it posts its EndDevice or the operator provisions it.
+			n.withheld.Add(1)
+			if status == NotificationDefault {
+				continue
+			}
+			t.Enter()
+			n.cancel(sub)
+			returned = true
+			return
+		}
 		t.Enter()
 		start = time.Now()
 		err := n.deliver(sub, status)

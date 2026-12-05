@@ -45,6 +45,9 @@ ErrNotStarted is matched by a call that needs what Start reads from the server (
 ```go
 type Agent struct {
 
+	// clock is the clock of the events: offsetClock, or eventTime, which
+	// follows Config.Clock as clockReads reads it.
+
 	// maxEvents is the bound of Config.MaxEvents: 0 for none.
 
 	// ctx is the context of the agent's own work (handlers, Responses),
@@ -57,10 +60,13 @@ type Agent struct {
 	// watched are the lists the last poll read, which the agent subscribes
 	// to; subs are its subscriptions, by subscribed href.
 
+	// drainOnce makes the first Close drain the event loops (drainLoops);
+	// the others wait for that.
+
 	// goroutines are the agent's own: the event loops, the lanes and
 	// Run's mirror (see Close).
 
-	// obs runs the Logger and Metrics.OnPoll, deliveries OnAssignments,
+	// obs runs the Logger and Metrics.OnPoll and OnResponse, deliveries OnAssignments,
 	// OnFile and OnDefaultDERControl (newLanes).
 
 }
@@ -106,11 +112,11 @@ ActiveDERControls returns the DERControls of IEEE 2030.5 active now, in order of
 func (a *Agent) Close()
 ```
 
-Close stops the agent: a Run in progress returns an error that matches ieee20305.ErrClosed, and the scheduling of events stops. Close ends the context of the agent's work, and waits until none of the agent's goroutines runs code of the library, which does not block once the agent is closed. It does not wait for code of the application: a goroutine of the agent that is in it when Close returns is abandoned, and counted by AbandonedCallbacks until it ends. Run closes the agent when it returns.
+Close stops the agent: a Run in progress returns an error that matches ieee20305.ErrClosed, and the scheduling of events stops. Close first lets the handlers of the events take the transitions already queued for them, for closeDrainWait (1 s) at most, with the agent's context, so that their Responses are posted; the transitions still queued then are discarded and counted (EventStats, Dropped). Close then ends the context of the agent's work, and waits until none of the agent's goroutines runs code of the library, which does not block once the agent is closed. Log records and Metrics calls after that are dropped and counted (DroppedObservations). It does not wait for code of the application: a goroutine of the agent that is in it when Close returns is abandoned, and counted by AbandonedCallbacks until it ends. Run closes the agent when it returns.
 
 What may still run after Close returns is that code only, and the agent's code on the same goroutine until it ends: the handling of a transition of an event (Metrics.OnEvent, the handler of its function set, the Response, the Logger), and Run's metering (Readings, the client's HTTP transport, the Logger). A handler that returns after Close has its Response posted with the agent's context, which Close ended: none is sent. A test, or a host that must know when no code of the agent runs any more, polls AbandonedCallbacks after Close.
 
-Close may be called more than once, from several goroutines at once, and from code of the application, which it does not wait for. Since v0.12.0 Close does not wait for handlers that are running; before, it waited for them, and Run waited for Readings.
+Close may be called more than once, from several goroutines at once, and from code of the application, which it does not wait for beyond closeDrainWait. Since v0.12.0 Close does not wait for handlers that are running; before, it waited for them, and Run waited for Readings. Before v0.17.0 Close discarded the transitions queued for the handlers at once, and counted none.
 
 #### func (Agent) DroppedObservations
 
@@ -118,7 +124,7 @@ Close may be called more than once, from several goroutines at once, and from co
 func (a *Agent) DroppedObservations() uint64
 ```
 
-DroppedObservations returns the log records and Metrics.OnPoll calls the agent dropped because observeQueue (64) of them already waited for the Logger or the Metrics. Since v0.15.0.
+DroppedObservations returns the log records and Metrics.OnPoll and OnResponse (since v0.17.0) calls the agent dropped because observeQueue (64) of them already waited for the Logger or the Metrics, or because the agent was closed (since v0.17.0). Since v0.15.0.
 
 #### func (Agent) EventStats
 
@@ -126,7 +132,7 @@ DroppedObservations returns the log records and Metrics.OnPoll calls the agent d
 func (a *Agent) EventStats(fs FunctionSet) schedule.Stats
 ```
 
-EventStats returns the counters of the events of the function set fs, from New on: Refused counts the events of the polls the agent left out because it kept Config.MaxEvents events (an event the server goes on listing is counted at each poll), and Coalesced and Dropped the transitions the handler did not get because it had fallen behind (see schedule.Stats).
+EventStats returns the counters of the events of the function set fs, from New on: Refused counts the events of the polls the agent left out because it kept Config.MaxEvents events (an event the server goes on listing is counted at each poll), and Coalesced and Dropped the transitions the handler did not get because it had fallen behind, or because Close discarded them (see schedule.Stats).
 
 #### func (Agent) Events
 
@@ -320,6 +326,16 @@ type Config struct {
 	OnDefaultDERControl func(ctx context.Context, d any) error
 	// Clock is the clock of the events: the local clock corrected to the
 	// server's when nil.
+	//
+	// The agent reads its Now in New, and after that once per poll on a
+	// goroutine of its own, which no poll waits for: a reading that has
+	// not returned when the next is due leaves that one out. Between two
+	// readings the agent keeps the time of its events by the operating
+	// system's clock, corrected by the last reading, with timers of the
+	// operating system: its AfterFunc is not called. Before v0.17.0 the
+	// scheduling of the events called Now and AfterFunc on Run's
+	// goroutine, and on their timers, and the polls stopped while a call
+	// blocked.
 	Clock schedule.Clock
 	// Seed seeds the randomization of the events: the SFDI when zero.
 	Seed uint64
@@ -341,7 +357,7 @@ type Config struct {
 
 Config configures an Agent.
 
-The functions of the application in it are called on these goroutines: OnAssignments, OnFile and OnDefaultDERControl on the agent's delivery goroutine, one call at a time; the Logger and Metrics.OnPoll on the agent's observation goroutine; the handler of the events of a function set on a goroutine of the agent, one per function set, one transition at a time; Readings on another goroutine of Run. No poll and no function set runs them. A poll waits up to 10 s for the OnAssignments, OnFile or OnDefaultDERControl it hands over, and takes its error; one that has not returned by then is logged, goes on, and its later error is logged; the polls meanwhile leave it the latest value. The Logger and Metrics.OnPoll are not waited for: beyond 64 waiting, records and calls are dropped and counted (DroppedObservations). The next transition and the Responses of a function set wait for its handler, the next post of readings for Readings. Close does not wait for any of them (see Close and AbandonedCallbacks). The functions of a poll and the handlers of events get a context that ends when the agent is closed; Readings that of Run. They may call the methods of the Agent, Close included (see Close). One that does not return normally is stopped there: the agent logs that at Error level with the stack, and goes on as if the function had returned an error. A handler of events or a function of a poll that calls runtime.Goexit ends the goroutine that calls it: the agent logs it, goes on as after an error, and calls the next on a new goroutine.
+The functions of the application in it are called on these goroutines: OnAssignments, OnFile and OnDefaultDERControl on the agent's delivery goroutine, one call at a time; the Logger, Metrics.OnPoll and Metrics.OnResponse on the agent's observation goroutine; the handler of the events of a function set on a goroutine of the agent, one per function set, one transition at a time; Readings on another goroutine of Run. No poll and no function set runs them. A poll waits up to 10 s for the OnAssignments, OnFile or OnDefaultDERControl it hands over, and takes its error; one that has not returned by then is logged, goes on, and its later error is logged; the polls meanwhile leave it the latest value. The Logger, Metrics.OnPoll and Metrics.OnResponse are not waited for: beyond 64 waiting, records and calls are dropped and counted (DroppedObservations). The next transition and the Responses of a function set wait for its handler, the next post of readings for Readings. Close does not wait for any of them (see Close and AbandonedCallbacks). The functions of a poll and the handlers of events get a context that ends when the agent is closed; Readings that of Run. They may call the methods of the Agent, Close included (see Close). One that does not return normally is stopped there: the agent logs that at Error level with the stack, and goes on as if the function had returned an error. A handler of events or a function of a poll that calls runtime.Goexit ends the goroutine that calls it: the agent logs it, goes on as after an error, and calls the next on a new goroutine.
 
 Before v0.15.0 the functions of a poll, the Logger and Metrics.OnPoll ran on the goroutine of Start or Run, which waited for them.
 
@@ -391,7 +407,7 @@ type Metrics interface {
 
 Metrics receives what an agent does, to count and time it: set it as Config.Metrics. OnPoll is called after each poll of the device's resources, OnEvent with each transition of an event of a function set, and OnResponse after each attempt to post a Response (with the Response's status, and the error of the attempt).
 
-The methods are called from the agent's goroutines: they must be safe for concurrent use, quick, and must not block. OnPoll is called on the agent's observation goroutine, after the poll, in order; beyond 64 waiting, calls are dropped and counted (Agent.DroppedObservations); before v0.15.0 it was called on the goroutine of Run. OnEvent on the goroutine that calls the handler of the function set, before it; OnResponse on that goroutine, or on Run's for a Response sent again. They may call the methods of the Agent, Close included. A method that does not return normally is stopped there: the agent logs that at Error level with the stack and goes on. Embed NopMetrics to implement only some.
+The methods are called from the agent's goroutines: they must be safe for concurrent use, quick, and must not block. OnPoll and OnResponse are called on the agent's observation goroutine, after the poll or the attempt, in order; beyond 64 waiting, calls are dropped and counted (Agent.DroppedObservations). Before v0.15.0 OnPoll was called on the goroutine of Run; before v0.17.0 OnResponse was called on the goroutine that posted the Response: the function set's, or Run's for a Response sent again. OnEvent is called on the goroutine that calls the handler of the function set, before it. They may call the methods of the Agent, Close included. A method that does not return normally is stopped there: the agent logs that at Error level with the stack and goes on. Embed NopMetrics to implement only some.
 
 ### type NopMetrics
 

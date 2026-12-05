@@ -56,6 +56,13 @@ type events struct {
 	order   []string
 	ended   bool
 	wake    chan struct{}
+	// closed is set, under pmu, when the server closes: what is still to
+	// be written from then on is discarded and counted (discarded).
+	closed    bool
+	discarded atomic.Uint64
+	// idle has a token when a write ends, the scheduler's channel closes,
+	// or EventMetrics is told of a transition (finish).
+	idle chan struct{}
 	// writing are the events whose status a write goroutine writes, under
 	// pmu: their next transition waits in pending. slots has a value for
 	// each write that holds one of the statusWriters; done is closed by
@@ -71,9 +78,13 @@ type events struct {
 	logs *lane.Lane
 
 	// observed is the queue of the transitions written, for EventMetrics
-	// (nil without one); dropped counts those it had no room for.
-	// stopObserve ends observe.
-	observed chan schedule.Transition
+	// (nil without one); dropped counts those it had no room for, and
+	// those discarded at Close. queued and told count those it took and
+	// those observe told (finish). omu orders observe1 and the discard of
+	// the queue at Close. stopObserve ends observe.
+	observed      chan schedule.Transition
+	omu           sync.Mutex
+	queued1, told atomic.Uint64
 	// queued, when set (by tests), runs on the writer after observe1.
 	queued      func()
 	dropped     atomic.Uint64
@@ -93,32 +104,19 @@ const statusWriters = 16
 
 // statusWriteWait bounds a write of an event status: the wait for its
 // event's reservation and the calls of the Store get a context that ends
-// then, and the writer counts the write out of statusWriters then, if it
-// has not returned. A write that does not finish in time is counted
+// then. A write that does not finish in time is counted
 // (Stats.EventStatusWriteTimeouts) and its transition tried again, unless
-// a later one of its event replaced it.
+// a later one of its event replaced it. A write keeps its slot of
+// statusWriters until it returns, however long that takes.
 var statusWriteWait = 30 * time.Second
 
 // eventLogQueue bounds the records of the writers that wait for the Logger.
 const eventLogQueue = 64
 
-// clockFunc is the schedule.Clock of a server: its Clock for the time, and
-// timers of the operating system for the delays.
-type clockFunc func() time.Time
-
-func (c clockFunc) Now() time.Time { return c() }
-
-func (clockFunc) AfterFunc(d time.Duration, f func()) schedule.Stopper {
-	return time.AfterFunc(d, f)
-}
-
 func newEvents(s *Server) *events {
-	clock := s.cfg.EventClock
-	if clock == nil {
-		clock = clockFunc(func() time.Time { return s.clock() })
-	}
-	e := &events{s: s, pending: map[string]schedule.Transition{}, wake: make(chan struct{}, 1), stopObserve: make(chan struct{}),
-		writing: map[string]bool{}, slots: make(chan struct{}, statusWriters), done: make(chan struct{})}
+	e := &events{s: s, pending: map[string]schedule.Transition{}, wake: make(chan struct{}, 1), idle: make(chan struct{}, 1),
+		stopObserve: make(chan struct{}),
+		writing:     map[string]bool{}, slots: make(chan struct{}, statusWriters), done: make(chan struct{})}
 	e.logs = lane.New(lane.Options{Size: eventLogQueue, Start: func() lane.Worker { return s.goroutines.Start() }, OnGoexit: func() {
 		s.log.Errorf("the Logger did not return normally (runtime.Goexit) on a record of the writer of event statuses: the record is lost")
 	}})
@@ -127,7 +125,8 @@ func newEvents(s *Server) *events {
 	// supersedes none: they are resolved without comparing them, and each
 	// transition is written. drain reads every transition at once: the
 	// scheduler's own queue stays short.
-	e.sched = schedule.New(schedule.Options{Clock: clock, NoConflicts: true, MaxEvents: -1})
+	e.readClock()
+	e.sched = schedule.New(schedule.Options{Clock: &s.eventTime, NoConflicts: true, MaxEvents: -1})
 	ch, _ := e.sched.Subscribe()
 	dt := s.goroutines.Start()
 	go e.drain(dt, ch)
@@ -141,13 +140,52 @@ func newEvents(s *Server) *events {
 	return e
 }
 
+// finish is the drain of Server.Close: it stops the scheduling of the
+// events, and waits, until ctx ends, for the writer to write what is
+// pending and for EventMetrics to be told of what was written.
+func (e *events) finish(ctx context.Context) {
+	// When ctx ends first, Close counts what drain had not taken, and the
+	// wait below ends at once.
+	_ = e.sched.Drain(ctx)
+	// The channel closes: drain (the goroutine) ends once every transition
+	// is pending.
+	e.sched.Close()
+	done := func() bool {
+		e.pmu.Lock()
+		defer e.pmu.Unlock()
+		return e.ended && len(e.pending) == 0 && len(e.writing) == 0 && e.told.Load() == e.queued1.Load()
+	}
+	for !done() {
+		select {
+		case <-e.idle:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
 // close stops the scheduling of the events, which ends drain and then the
-// writer, and stops observe.
+// writer, and stops observe. What is still to be written, and what
+// EventMetrics has not been told of, is discarded and counted.
 func (e *events) close() {
 	e.sched.Close()
 	e.stopOnce.Do(func() {
 		close(e.stopObserve)
 		close(e.done)
+		e.pmu.Lock()
+		e.closed = true
+		e.discarded.Add(uint64(len(e.pending)))
+		e.pmu.Unlock()
+		e.omu.Lock()
+		for queued := true; queued; {
+			select {
+			case <-e.observed:
+				e.dropped.Add(1)
+			default:
+				queued = false
+			}
+		}
+		e.omu.Unlock()
 	})
 	e.logs.Close()
 }
@@ -156,6 +194,14 @@ func (e *events) close() {
 func (e *events) signal() {
 	select {
 	case e.wake <- struct{}{}:
+	default:
+	}
+}
+
+// signalIdle wakes finish.
+func (e *events) signalIdle() {
+	select {
+	case e.idle <- struct{}{}:
 	default:
 	}
 }
@@ -171,10 +217,16 @@ func (e *events) drain(t *track.Goroutine, ch <-chan schedule.Transition) {
 			continue
 		}
 		e.pmu.Lock()
-		if _, ok := e.pending[tr.Event.MRID]; !ok {
+		_, ok := e.pending[tr.Event.MRID]
+		switch {
+		case e.closed:
+			e.discarded.Add(1)
+		case !ok:
 			e.order = append(e.order, tr.Event.MRID)
+			fallthrough
+		default:
+			e.pending[tr.Event.MRID] = tr
 		}
-		e.pending[tr.Event.MRID] = tr
 		e.pmu.Unlock()
 		e.signal()
 	}
@@ -182,6 +234,7 @@ func (e *events) drain(t *track.Goroutine, ch <-chan schedule.Transition) {
 	e.ended = true
 	e.pmu.Unlock()
 	e.signal()
+	e.signalIdle()
 }
 
 // next returns the next transition to write, of an event whose status no
@@ -221,19 +274,25 @@ func (e *events) next() (schedule.Transition, bool) {
 func (e *events) written(mrid string, tr schedule.Transition, again bool) {
 	e.pmu.Lock()
 	delete(e.writing, mrid)
-	if _, later := e.pending[mrid]; again && !later && !e.ended {
+	_, later := e.pending[mrid]
+	switch {
+	case !again || later:
+	case e.closed:
+		e.discarded.Add(1)
+	case !e.ended:
 		e.pending[mrid] = tr
 		e.order = append(e.order, mrid)
 	}
 	e.pmu.Unlock()
 	e.signal()
+	e.signalIdle()
 }
 
 // run hands the transitions to write to write goroutines (writeOne), as
 // a slot of statusWriters is free, until the scheduler or the server
 // closes. It runs no code of the application, and waits for no write: a
-// write that does not return holds its event and, for statusWriteWait at
-// most, its slot.
+// write that does not return holds its event and its slot. While every
+// slot is held, the transitions wait in pending, one per event.
 func (e *events) run(t *track.Goroutine) {
 	defer t.End()
 	for {
@@ -244,6 +303,7 @@ func (e *events) run(t *track.Goroutine) {
 		select {
 		case e.slots <- struct{}{}:
 		case <-e.done:
+			e.discarded.Add(1)
 			return
 		}
 		wt := e.s.goroutines.Start()
@@ -254,22 +314,19 @@ func (e *events) run(t *track.Goroutine) {
 // writeOne writes the status the transition tr sets, on a goroutine of its
 // own, which counts as in application code for it (t.Enter): the Store,
 // and the notifications the change schedules. Its slot is freed when it
-// returns, or after statusWriteWait. A write that ends the goroutine
+// returns (before v0.17.0, also after statusWriteWait, while the Store
+// might still run). A write that ends the goroutine
 // (runtime.Goexit) or panics is logged, and leaves the status unwritten
 // (contain).
 func (e *events) writeOne(t *track.Goroutine, tr schedule.Transition) {
 	defer t.End()
-	var free, late sync.Once
-	release := func() { free.Do(func() { <-e.slots }) }
+	var late sync.Once
 	timedOut := func() { late.Do(func() { e.timeouts.Add(1) }) }
-	timer := time.AfterFunc(statusWriteWait, func() {
-		timedOut()
-		release()
-	})
+	timer := time.AfterFunc(statusWriteWait, timedOut)
 	ended, written, again := false, false, false
 	defer func() {
 		timer.Stop()
-		release()
+		<-e.slots
 		if !ended {
 			e.failed.Add(1)
 			e.log.Errorf("the status write of event %s did not return normally (runtime.Goexit in code of the application)", tr.Event.MRID)
@@ -321,16 +378,25 @@ func (e *events) contain(ctx context.Context, t schedule.Transition) (written, a
 }
 
 // observe1 queues the transition t, written, for EventMetrics; when the
-// queue is full it is dropped and counted (Stats.DroppedEventTransitions).
+// queue is full, or the server closed, it is dropped and counted
+// (Stats.DroppedEventTransitions).
 func (e *events) observe1(t schedule.Transition) {
 	if e.observed == nil {
 		return
 	}
+	e.omu.Lock()
 	select {
-	case e.observed <- t:
-	default:
+	case <-e.stopObserve:
 		e.dropped.Add(1)
+	default:
+		select {
+		case e.observed <- t:
+			e.queued1.Add(1)
+		default:
+			e.dropped.Add(1)
+		}
 	}
+	e.omu.Unlock()
 	if e.queued != nil {
 		e.queued()
 	}
@@ -339,7 +405,8 @@ func (e *events) observe1(t schedule.Transition) {
 // observe tells EventMetrics of the transitions written, in order, until
 // the server closes; it reports none after that. A method that panics is
 // stopped there and logged; one that ends the goroutine (runtime.Goexit)
-// is logged, and observe goes on on a new goroutine.
+// is logged, after observe goes on on a new goroutine. Both log through
+// the writers' queue (log), which observe does not wait for.
 func (e *events) observe(t *track.Goroutine) {
 	defer t.End()
 	ended := false
@@ -347,9 +414,9 @@ func (e *events) observe(t *track.Goroutine) {
 		if ended {
 			return
 		}
-		e.s.log.Errorf("EventMetrics.OnEventTransition did not return normally (runtime.Goexit): the transitions go on being reported")
 		nt := e.s.goroutines.Start()
 		go e.observe(nt)
+		e.log.Errorf("EventMetrics.OnEventTransition did not return normally (runtime.Goexit): the transitions go on being reported")
 	}()
 	em := e.s.metrics.(EventMetrics)
 	for {
@@ -367,15 +434,25 @@ func (e *events) observe(t *track.Goroutine) {
 			return
 		case tr := <-e.observed:
 			t.Enter()
-			e.transition(em, tr)
+			e.tell(em, tr)
 			t.Leave()
 		}
 	}
 }
 
+// tell tells em of the transition t, and counts it told however the call
+// ends.
+func (e *events) tell(em EventMetrics, t schedule.Transition) {
+	defer func() {
+		e.told.Add(1)
+		e.signalIdle()
+	}()
+	e.transition(em, t)
+}
+
 // transition tells em of the transition t.
 func (e *events) transition(em EventMetrics, t schedule.Transition) {
-	defer callback.Rescue(e.s.log, "EventMetrics.OnEventTransition")
+	defer callback.Rescue(e.log, "EventMetrics.OnEventTransition")
 	name, _ := e.s.profile.ElementName(t.Event.Value)
 	em.OnEventTransition(name.Local, t.From, t.To)
 }
@@ -443,8 +520,20 @@ func eventStatus(v any) *ieee20305.EventStatus {
 	return f.Addr().Interface().(*ieee20305.EventStatus)
 }
 
-// changed is told of a change of the node at href, or of its deletion.
+// readClock reads the clock of the events, on a goroutine of a request or
+// of a status write: the time of the scheduler follows it (eventTime).
+func (e *events) readClock() {
+	if ec := e.s.cfg.EventClock; ec != nil {
+		e.s.eventTime.Set(ec.Now())
+		return
+	}
+	e.s.clock()
+}
+
+// changed is told of a change of the node at href, or of its deletion, on
+// the goroutine of the change.
 func (e *events) changed(href string, node *Node, deleted bool) {
+	e.readClock()
 	if deleted {
 		var gone []string
 		for _, ev := range e.sched.Events() {
@@ -467,6 +556,43 @@ func (e *events) changed(href string, node *Node, deleted bool) {
 	e.prune()
 }
 
+// load schedules the events of the store, after a restart: their status
+// follows from the time, as if the server had run all along. The events
+// that ended longer than EventRetention ago are left out. Before v0.17.0 a
+// server scheduled none of them until it was told of a change of each, and
+// their status stayed as the last server left it.
+func (e *events) load(ctx context.Context) error {
+	hrefs, err := e.s.store.Hrefs(ctx)
+	if err != nil {
+		return err
+	}
+	e.readClock()
+	now := e.s.eventTime.Now()
+	var evs []schedule.Event
+	for _, h := range hrefs {
+		node, err := e.s.store.Get(ctx, h)
+		if err != nil || eventStatus(node.Value) == nil {
+			continue
+		}
+		ev, err := schedule.FromEvent(node.Value, 0, node.Parent)
+		if err != nil || ev.End().Add(e.retention()).Before(now) {
+			continue
+		}
+		ev.MRID = h
+		evs = append(evs, ev)
+	}
+	e.sched.UpsertAll(evs)
+	return nil
+}
+
+// retention is Config.EventRetention: 24 hours when not positive.
+func (e *events) retention() time.Duration {
+	if r := e.s.cfg.EventRetention; r > 0 {
+		return r
+	}
+	return 24 * time.Hour
+}
+
 // prune forgets, at most once a minute, the events that ended longer than
 // EventRetention ago: their status no longer changes, and the scheduler of
 // a long-running server would otherwise grow without end.
@@ -479,10 +605,7 @@ func (e *events) prune() {
 	}
 	e.lastPrune = now
 	e.mu.Unlock()
-	retention := e.s.cfg.EventRetention
-	if retention <= 0 {
-		retention = 24 * time.Hour
-	}
+	retention := e.retention()
 	var ended []string
 	for _, ev := range e.sched.Events() {
 		if ev.End().Add(retention).Before(now) {

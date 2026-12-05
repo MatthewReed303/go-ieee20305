@@ -257,11 +257,12 @@ func TestRespond(t *testing.T) {
 	}
 	a.pending = nil
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if len(m.responses) != 5 {
-		t.Errorf("%d Responses in the metrics, want 5", len(m.responses))
-	}
+	// OnResponse runs on the observation lane.
+	waitFor(t, "5 Responses in the metrics", func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return len(m.responses) == 5
+	})
 }
 
 // TestFlowReservationResponses has the agent follow the

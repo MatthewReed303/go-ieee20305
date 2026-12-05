@@ -33,13 +33,13 @@ func (h *harness) owned(t *testing.T, href, name string) int {
 	return n
 }
 
-// An aggregator registers the devices it manages and those the operator
-// did not give the server; never a device the operator gave the server
-// without assigning it to the aggregator, and with AssignedDevicesOnly
-// only the devices the operator assigned it.
+// An aggregator registers the devices it manages and, with
+// AggregatorFirstClaim, those the operator did not give the server; never
+// a device the operator gave the server without assigning it to the
+// aggregator, and by default only the devices the operator assigned it.
 func TestAggregatorRegistration(t *testing.T) {
 	ctx := context.Background()
-	h := newHarness(t, server.Config{}, "agg", "op", "dev", "new", "mine")
+	h := newHarness(t, server.Config{AggregatorFirstClaim: true}, "agg", "op", "dev", "new", "mine")
 	a := h.srv.Admin()
 	if _, err := a.ProvisionDevice(ctx, server.DeviceSpec{LFDI: h.id("agg"), Role: server.RoleAggregator}); err != nil {
 		t.Fatal(err)
@@ -78,7 +78,7 @@ func TestAggregatorRegistration(t *testing.T) {
 		t.Errorf("a device the operator deleted registers: %d", status)
 	}
 
-	h2 := newHarness(t, server.Config{AssignedDevicesOnly: true}, "agg", "new", "mine")
+	h2 := newHarness(t, server.Config{}, "agg", "new", "mine")
 	a2 := h2.srv.Admin()
 	if _, err := a2.ProvisionDevice(ctx, server.DeviceSpec{LFDI: h2.id("agg"), Role: server.RoleAggregator}); err != nil {
 		t.Fatal(err)
@@ -88,10 +88,10 @@ func TestAggregatorRegistration(t *testing.T) {
 		t.Fatal(err)
 	}
 	if status, _, _ := h2.do(t, "agg", http.MethodPost, server.EndDeviceListHref, h2.own(t, "new")); status != http.StatusForbidden {
-		t.Errorf("AssignedDevicesOnly: an aggregator registers a device the server was not given: %d", status)
+		t.Errorf("by default, an aggregator registers a device the server was not given: %d", status)
 	}
 	if _, hdr, _ := h2.do(t, "agg", http.MethodPost, server.EndDeviceListHref, h2.own(t, "mine")); hdr.Get("Location") != mine {
-		t.Errorf("AssignedDevicesOnly: an aggregator registers its device: %q", hdr.Get("Location"))
+		t.Errorf("by default, an aggregator registers its device: %q", hdr.Get("Location"))
 	}
 	// Its aggregator deletes and registers it again: the assignment stays.
 	if status, _, _ := h2.do(t, "agg", http.MethodDelete, mine, nil); status != http.StatusNoContent {
@@ -103,6 +103,64 @@ func TestAggregatorRegistration(t *testing.T) {
 	}
 	if status, _, _ := h2.do(t, "agg", http.MethodGet, hdr.Get("Location"), nil); status != http.StatusOK {
 		t.Errorf("the aggregator reads the new EndDevice: %d", status)
+	}
+}
+
+// By default an aggregator registers no device the operator has not given
+// the server: the EndDevice of an LFDI it was not assigned is refused with
+// 403, and the device stays unregistered; the device assigned to it
+// registers. Before v0.17.0 the first aggregator to post an LFDI the
+// server was not given registered it, and managed it from then on.
+func TestAnAggregatorRegistersOnlyItsAssignedDevicesByDefault(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t, server.Config{}, "agg", "unassigned", "mine")
+	a := h.srv.Admin()
+	if _, err := a.ProvisionDevice(ctx, server.DeviceSpec{LFDI: h.id("agg"), Role: server.RoleAggregator}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.ProvisionDevice(ctx, server.DeviceSpec{LFDI: h.id("mine"), ManagedBy: h.id("agg")}); err != nil {
+		t.Fatal(err)
+	}
+	if status, hdr, _ := h.do(t, "agg", http.MethodPost, server.EndDeviceListHref, h.own(t, "unassigned")); status != http.StatusForbidden {
+		t.Errorf("an aggregator registers an LFDI the server was not given: %d %q, want 403", status, hdr.Get("Location"))
+	}
+	if ed := a.EndDevice(h.id("unassigned")); ed != "" {
+		t.Errorf("the device the aggregator posted has the EndDevice %q", ed)
+	}
+	if status, _, _ := h.do(t, "agg", http.MethodPost, server.EndDeviceListHref, h.own(t, "mine")); status != http.StatusCreated {
+		t.Errorf("an aggregator registers the device assigned to it: %d", status)
+	}
+}
+
+// AggregatorFirstClaim lets an aggregator register an LFDI the server was
+// not given, which it then manages; AssignedDevicesOnly overrides it.
+func TestAggregatorFirstClaim(t *testing.T) {
+	ctx := context.Background()
+	for _, c := range []struct {
+		name string
+		cfg  server.Config
+		want int
+	}{
+		{"AggregatorFirstClaim", server.Config{AggregatorFirstClaim: true}, http.StatusCreated},
+		{"and AssignedDevicesOnly", server.Config{AggregatorFirstClaim: true, AssignedDevicesOnly: true}, http.StatusForbidden},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t, c.cfg, "agg", "new")
+			a := h.srv.Admin()
+			if _, err := a.ProvisionDevice(ctx, server.DeviceSpec{LFDI: h.id("agg"), Role: server.RoleAggregator}); err != nil {
+				t.Fatal(err)
+			}
+			status, hdr, _ := h.do(t, "agg", http.MethodPost, server.EndDeviceListHref, h.own(t, "new"))
+			if status != c.want {
+				t.Fatalf("an aggregator registers an LFDI the server was not given: %d, want %d", status, c.want)
+			}
+			if status != http.StatusCreated {
+				return
+			}
+			if s, _, _ := h.do(t, "agg", http.MethodGet, hdr.Get("Location"), nil); s != http.StatusOK {
+				t.Errorf("the aggregator reads the EndDevice it registered: %d", s)
+			}
+		})
 	}
 }
 

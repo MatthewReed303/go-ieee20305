@@ -12,8 +12,8 @@ import (
 	"github.com/otfabric/go-ieee20305/internal/lane"
 )
 
-// observeQueue bounds the log records and Metrics.OnPoll calls that wait
-// for the agent's observation goroutine; beyond it they are dropped and
+// observeQueue bounds the log records and Metrics.OnPoll and OnResponse
+// calls that wait for the agent's observation goroutine; beyond it they are dropped and
 // counted (DroppedObservations).
 const observeQueue = 64
 
@@ -25,13 +25,13 @@ const observeQueue = 64
 var pollCallbackWait = 10 * time.Second
 
 // newLanes starts the agent's two lanes: the observation lane runs its
-// Logger and Metrics.OnPoll, the delivery lane OnAssignments, OnFile and
+// Logger and Metrics.OnPoll and OnResponse, the delivery lane OnAssignments, OnFile and
 // OnDefaultDERControl. Neither Run's loop nor a function set's goroutine
 // runs them.
 func (a *Agent) newLanes(inner ieee20305.Logger) {
 	start := func() lane.Worker { return a.goroutines.Start() }
 	a.obs = lane.New(lane.Options{Size: observeQueue, Start: start, OnGoexit: func() {
-		inner.Errorf("the Logger or Metrics.OnPoll did not return normally (runtime.Goexit): its record is lost")
+		inner.Errorf("the Logger, Metrics.OnPoll or Metrics.OnResponse did not return normally (runtime.Goexit): its record is lost")
 	}})
 	// One call of each kind at most is queued or running (await).
 	a.deliveries = lane.New(lane.Options{Size: 3, Start: start})
@@ -42,11 +42,29 @@ func (a *Agent) newLanes(inner ieee20305.Logger) {
 func (a *Agent) closeLanes() {
 	a.obs.Close()
 	a.deliveries.Close()
+	if a.clockReads != nil {
+		a.clockReads.Close()
+	}
 }
 
-// DroppedObservations returns the log records and Metrics.OnPoll calls
+// readClock has Config.Clock read on its own lane, which the caller does
+// not wait for: the time of the events follows it (eventTime). A reading
+// queued already makes this one needless.
+func (a *Agent) readClock() {
+	if a.clockReads == nil {
+		return
+	}
+	a.clockReads.Do(func() {
+		defer callback.Rescue(a.log, "Config.Clock")
+		a.eventTime.Set(a.cfg.Clock.Now())
+	})
+}
+
+// DroppedObservations returns the log records and Metrics.OnPoll and
+// OnResponse (since v0.17.0) calls
 // the agent dropped because observeQueue (64) of them already waited for
-// the Logger or the Metrics. Since v0.15.0.
+// the Logger or the Metrics, or because the agent was closed (since
+// v0.17.0). Since v0.15.0.
 func (a *Agent) DroppedObservations() uint64 { return a.obs.Dropped() }
 
 // onPoll reports a poll to Metrics.OnPoll on the observation lane.

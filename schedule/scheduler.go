@@ -4,6 +4,7 @@ package schedule
 
 import (
 	"cmp"
+	"context"
 	"hash/fnv"
 	"math"
 	"math/rand/v2"
@@ -154,8 +155,21 @@ type Options struct {
 	// events, as a client does. A server leaves it off.
 	Randomize bool
 	// Conflicts reports whether two events compete for the same thing,
-	// so that one can supersede the other. When nil, all events
-	// conflict. See DERConflicts and DRLCConflicts.
+	// so that one can supersede the other: a is the event of higher
+	// precedence. When nil, all events conflict. See DERConflicts and
+	// DRLCConflicts.
+	//
+	// The Scheduler calls it with no lock of its own held, on the
+	// goroutine of Upsert or UpsertAll, for each pair of an event they
+	// add or change and a live event whose interval overlaps it, once
+	// per pair and change; resolving the events (on the timer, and in
+	// the other methods) uses the answers kept, and calls it no more.
+	// Its answer for two events must not change while they do not.
+	// Conflicts may call the methods of the Scheduler: a call made
+	// meanwhile is not held up by it, and an Upsert whose answers a
+	// concurrent change made stale asks again for the pairs that change
+	// made new. Before v0.17.0 the Scheduler called it with its lock
+	// held, each time it resolved the events.
 	Conflicts func(a, b Event) bool
 	// NoConflicts says that no two events conflict, so that none
 	// supersedes another, as on a server: Conflicts is not called. Events
@@ -190,7 +204,9 @@ type Stats struct {
 	Refused uint64
 	// Coalesced counts the transitions a full subscriber queue left out
 	// because a later transition of the same event followed them, and
-	// Dropped those it left out to make room otherwise (the oldest).
+	// Dropped those it left out to make room otherwise (the oldest), and
+	// those Close discarded: queued for a subscriber, or taken for it and
+	// not delivered. Before v0.17.0 Close did not count them.
 	Coalesced, Dropped uint64
 }
 
@@ -220,6 +236,8 @@ type Scheduler struct {
 	// reads numbers the reads of the Clock: each method reads Now before
 	// it takes mu (see now).
 	reads atomic.Uint64
+	// asked counts the calls of Conflicts, for the tests.
+	asked atomic.Uint64
 
 	mu     sync.Mutex
 	events map[string]*entry
@@ -265,6 +283,11 @@ type entry struct {
 	// ws and we are the window in which the event is planned to be
 	// active; empty when it is not.
 	ws, we time.Time
+	// ver counts the changes of ev, and conf holds the answers of
+	// Conflicts for the live events whose interval overlaps that of
+	// this one, while both are live (see prepare).
+	ver  uint64
+	conf map[*entry]bool
 }
 
 // New returns a Scheduler with options o.
@@ -416,14 +439,17 @@ func abs(n int32) int32 {
 // (see Stats).
 func (s *Scheduler) Upsert(e Event) {
 	t, n := s.read()
-	s.mu.Lock()
+	evs := []Event{e}
+	answers, ok := s.prepare(evs, t)
 	defer s.unlock()
-	if s.closed {
+	if !ok {
 		return
 	}
 	now := s.now(t, n)
 	var out []Transition
-	if r := s.upsert(e, now, &out); r != upserted {
+	r := s.upsert(e, now, &out)
+	s.install(evs, answers)
+	if r != upserted {
 		return
 	}
 	s.evaluate(now, &out)
@@ -440,9 +466,9 @@ func (s *Scheduler) Upsert(e Event) {
 // Scheduler kept MaxEvents events.
 func (s *Scheduler) UpsertAll(evs []Event) (refused int) {
 	t, n := s.read()
-	s.mu.Lock()
+	answers, ok := s.prepare(evs, t)
 	defer s.unlock()
-	if s.closed {
+	if !ok {
 		return 0
 	}
 	now := s.now(t, n)
@@ -452,9 +478,192 @@ func (s *Scheduler) UpsertAll(evs []Event) (refused int) {
 			refused++
 		}
 	}
+	s.install(evs, answers)
 	s.evaluate(now, &out)
 	s.publish(out)
 	return refused
+}
+
+// answer is the answer of Conflicts for the events evs[i] and, when other
+// is nil, evs[j], else the live event other.
+type answer struct {
+	i, j     int
+	other    *entry
+	conflict bool
+}
+
+// pairKey identifies a pair whose answer prepare took: an event of the
+// upsert, and another of it (j) or a live event at a change (other, ver).
+type pairKey struct {
+	i, j  int
+	other *entry
+	ver   uint64
+}
+
+// placed is an event of an upsert, with its randomized interval.
+type placed struct {
+	i          int
+	start, end time.Time
+	ev         Event
+	live       *entry // a live event of s; nil for one of the upsert
+}
+
+// prepare takes the answers of Conflicts that resolving the events once
+// evs are upserted needs: for each event of evs that will be live, and
+// each live event, of evs or of s, whose interval overlaps its own. It
+// calls Conflicts with no lock held, and returns with s.mu held and the
+// answers current: a change by another call meanwhile makes it ask for
+// the pairs that change made new, and only those. ok is false when s is
+// closed. t is the time the caller read: an event that ends by then is
+// received Completed, and needs no answer.
+func (s *Scheduler) prepare(evs []Event, t time.Time) (answers []answer, ok bool) {
+	if s.independent {
+		s.mu.Lock()
+		return nil, !s.closed
+	}
+	// The randomized intervals of evs: of each MRID the last event, which
+	// the upsert leaves, in the order the MRIDs first come, in which the
+	// upsert adds them.
+	at := make(map[string]int, len(evs))
+	own := make([]placed, 0, len(evs))
+	for i, e := range evs {
+		n, seen := at[e.MRID]
+		if !seen {
+			n = len(own)
+			at[e.MRID] = n
+			own = append(own, placed{})
+		}
+		own[n] = placed{i: i, ev: e}
+	}
+	for n := range own {
+		en := &entry{ev: own[n].ev}
+		s.place(en)
+		own[n].start, own[n].end = en.start, en.end
+	}
+	memo := map[pairKey]bool{}
+	for {
+		s.mu.Lock()
+		if s.closed {
+			return nil, false
+		}
+		answers = answers[:0]
+		var asks []pairKey
+		var args [][2]Event
+		s.pairs(own, t, func(k pairKey, a, b Event) {
+			c, known := memo[k]
+			if !known {
+				asks = append(asks, k)
+				args = append(args, [2]Event{a, b})
+				return
+			}
+			answers = append(answers, answer{i: k.i, j: k.j, other: k.other, conflict: c})
+		})
+		if len(asks) == 0 {
+			return answers, true
+		}
+		s.mu.Unlock()
+		for n, k := range asks {
+			s.asked.Add(1)
+			memo[k] = s.conflicts(args[n][0], args[n][1])
+		}
+	}
+}
+
+// pairs calls f for each pair of an event of own that will be live and a
+// live event, of own or of s, whose interval overlaps its own: with the
+// pair's key, and the two events in order of precedence. The caller holds
+// s.mu.
+func (s *Scheduler) pairs(own []placed, t time.Time, f func(k pairKey, a, b Event)) {
+	// The events of own that a new event refused at MaxEvents, or that
+	// will not be live, need no answer.
+	count := len(s.events)
+	all := make([]placed, 0, len(own)+len(s.events))
+	replaced := make(map[string]bool, len(own))
+	for _, p := range own {
+		replaced[p.ev.MRID] = true
+		en, known := s.events[p.ev.MRID]
+		switch {
+		case known && en.ev.Status.Terminal():
+			continue
+		case !known && s.maxEvents > 0 && count >= s.maxEvents:
+			continue
+		case !known:
+			count++
+			if p.ev.Status.Terminal() || !p.end.After(t) {
+				continue
+			}
+		}
+		all = append(all, p)
+	}
+	for _, en := range s.events {
+		if !replaced[en.ev.MRID] && !en.ev.Status.Terminal() {
+			all = append(all, placed{i: -1, start: en.start, end: en.end, ev: en.ev, live: en})
+		}
+	}
+	// By start: the intervals that can overlap [start, end) start before
+	// end, and no longer than the longest interval before start.
+	slices.SortFunc(all, func(a, b placed) int { return a.start.Compare(b.start) })
+	var longest time.Duration
+	for _, p := range all {
+		longest = max(longest, p.end.Sub(p.start))
+	}
+	for _, p := range all {
+		if p.live != nil || !p.start.Before(p.end) {
+			continue
+		}
+		from := p.start.Add(-longest)
+		lo, _ := slices.BinarySearchFunc(all, from, func(q placed, t time.Time) int {
+			if q.start.After(t) {
+				return 1
+			}
+			return -1
+		})
+		for _, q := range all[lo:] {
+			if !q.start.Before(p.end) {
+				break
+			}
+			if (q.live == nil && q.i <= p.i) || !overlap(p.start, p.end, q.start, q.end) {
+				continue
+			}
+			k := pairKey{i: p.i, j: q.i, other: q.live}
+			if q.live != nil {
+				k.j, k.ver = -1, q.live.ver
+			}
+			if compare(p.ev, q.ev) < 0 {
+				f(k, p.ev, q.ev)
+			} else {
+				f(k, q.ev, p.ev)
+			}
+		}
+	}
+}
+
+// install keeps the answers prepare took for evs, now upserted. The caller
+// holds s.mu, as it has since prepare returned.
+func (s *Scheduler) install(evs []Event, answers []answer) {
+	for _, a := range answers {
+		en := s.events[evs[a.i].MRID]
+		other := a.other
+		if other == nil {
+			other = s.events[evs[a.j].MRID]
+		}
+		if en.conf == nil {
+			en.conf = map[*entry]bool{}
+		}
+		if other.conf == nil {
+			other.conf = map[*entry]bool{}
+		}
+		en.conf[other], other.conf[en] = a.conflict, a.conflict
+	}
+}
+
+// unlink forgets the answers of Conflicts for en: its event changed, ended
+// or went. The caller holds s.mu.
+func (s *Scheduler) unlink(en *entry) {
+	for other := range en.conf {
+		delete(other.conf, en)
+	}
+	en.conf = nil
 }
 
 // The outcomes of upsert.
@@ -471,6 +680,8 @@ func (s *Scheduler) upsert(e Event, now time.Time, out *[]Transition) int {
 	if ok {
 		e.Status = en.ev.Status
 		en.ev = e
+		en.ver++
+		s.unlink(en)
 		s.place(en)
 		if e.Status.Terminal() {
 			return unchanged
@@ -566,7 +777,8 @@ func (s *Scheduler) RemoveAll(mrids []string) (removed int) {
 		return 0
 	}
 	for _, mrid := range mrids {
-		if _, ok := s.events[mrid]; ok {
+		if en, ok := s.events[mrid]; ok {
+			s.unlink(en)
 			delete(s.events, mrid)
 			removed++
 		}
@@ -589,6 +801,7 @@ func (s *Scheduler) set(en *entry, to Status, now time.Time, out *[]Transition) 
 	en.ev.Status = to
 	if to.Terminal() {
 		en.ws, en.we = time.Time{}, time.Time{}
+		s.unlink(en)
 	}
 	*out = append(*out, Transition{Event: en.ev, From: from, To: to, At: now})
 }
@@ -651,7 +864,7 @@ func (s *Scheduler) evaluate(now time.Time, out *[]Transition) {
 		}
 		for _, w := range accepted[lo:hi] {
 			s.checks++
-			if !overlap(start, end, w.ws, w.we) || !s.conflicts(w.ev, en.ev) {
+			if !overlap(start, end, w.ws, w.we) || !en.conf[w] {
 				continue
 			}
 			if !running {
@@ -900,6 +1113,7 @@ func (s *Scheduler) subscribe() (*subscriber, func()) {
 		wake:   make(chan struct{}, 1),
 		done:   make(chan struct{}),
 		exited: make(chan struct{}),
+		idle:   make(chan struct{}, 1),
 		size:   s.queueSize,
 	}
 	if s.closed {
@@ -936,33 +1150,71 @@ func (s *Scheduler) Stats() Stats {
 	return s.stats
 }
 
+// Drain stops the scheduling, as Close does: afterwards Upsert, Cancel and
+// Remove do nothing, the timer is stopped, and no transition is added. It
+// keeps the subscriptions, and waits until each subscriber has taken the
+// transitions queued for it, or until ctx ends, whose error it returns.
+// Close then ends the subscriptions, and counts what they had not taken
+// (Stats.Dropped). Drain calls no code of the application, and may be
+// called more than once, and from several goroutines at once. Since
+// v0.17.0.
+func (s *Scheduler) Drain(ctx context.Context) error {
+	s.mu.Lock()
+	t := s.halt()
+	subs := make([]*subscriber, 0, len(s.subs))
+	for sub := range s.subs {
+		subs = append(subs, sub)
+	}
+	s.mu.Unlock()
+	stopTimer(t)
+	for _, sub := range subs {
+		if err := sub.drain(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Close stops the Scheduler: it ends every subscription, dropping the
-// transitions not yet read, and waits for their goroutines to finish.
-// Afterwards Upsert, Cancel and Remove do nothing. Close may be called more
-// than once, and from several goroutines at once.
+// transitions not yet read, which it counts (Stats.Dropped), and waits for
+// their goroutines to finish. Afterwards Upsert, Cancel and Remove do
+// nothing. Drain first lets the subscribers take what is queued. Close may
+// be called more than once, and from several goroutines at once.
 func (s *Scheduler) Close() {
 	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		s.wg.Wait()
-		return
-	}
-	s.closed = true
-	t := s.timer
-	s.timer, s.timerAt, s.arming, s.stopping = nil, time.Time{}, nil, nil
+	t := s.halt()
 	subs := s.subs
 	s.subs = nil
 	s.mu.Unlock()
-	// A timer of the operating system is stopped; Close calls no code of
-	// the application, so the Stop of another Clock is not called: its
-	// call finds the Scheduler closed and does nothing.
+	stopTimer(t)
+	var lost uint64
+	for sub := range subs {
+		lost += sub.stop()
+	}
+	if lost > 0 {
+		s.mu.Lock()
+		s.stats.Dropped += lost
+		s.mu.Unlock()
+	}
+	s.wg.Wait()
+}
+
+// halt stops the scheduling, and returns the timer to stop, the first
+// time. The caller holds s.mu.
+func (s *Scheduler) halt() Stopper {
+	s.closed = true
+	t := s.timer
+	s.timer, s.timerAt, s.arming, s.stopping = nil, time.Time{}, nil, nil
+	return t
+}
+
+// stopTimer stops a timer of the operating system. Close and Drain call no
+// code of the application, so the Stop of another Clock is not called: its
+// call finds the Scheduler closed and does nothing.
+func stopTimer(t Stopper) {
 	if tm, ok := t.(*time.Timer); ok {
 		tm.Stop()
 	}
-	for sub := range subs {
-		sub.stop()
-	}
-	s.wg.Wait()
 }
 
 // subscriber delivers transitions to one channel from a queue of at most
@@ -982,6 +1234,8 @@ type subscriber struct {
 	done   chan struct{}
 	once   sync.Once
 	exited chan struct{}
+	// idle has a token when run has delivered a transition (drain).
+	idle chan struct{}
 }
 
 // push queues ts, making room as Options.QueueSize says, and counts in st
@@ -1051,14 +1305,53 @@ func (sub *subscriber) run() {
 			sub.sending = false
 			sub.sent++
 			sub.mu.Unlock()
+			select {
+			case sub.idle <- struct{}{}:
+			default:
+			}
 		case <-sub.done:
 			return
 		}
 	}
 }
 
-// stop ends the subscription and waits for its goroutine.
-func (sub *subscriber) stop() {
-	sub.once.Do(func() { close(sub.done) })
+// stop ends the subscription and waits for its goroutine. The first call
+// returns the transitions the subscriber had not taken, which it drops.
+func (sub *subscriber) stop() (lost uint64) {
+	first := false
+	sub.once.Do(func() {
+		first = true
+		close(sub.done)
+	})
 	<-sub.exited
+	if !first {
+		return 0
+	}
+	sub.mu.Lock()
+	defer sub.mu.Unlock()
+	lost = uint64(len(sub.queue))
+	if sub.sending {
+		lost++
+	}
+	return lost
+}
+
+// drain waits until the subscriber has taken every transition queued for
+// it, its subscription ended, or ctx ended.
+func (sub *subscriber) drain(ctx context.Context) error {
+	for {
+		sub.mu.Lock()
+		idle := len(sub.queue) == 0 && !sub.sending
+		sub.mu.Unlock()
+		if idle {
+			return nil
+		}
+		select {
+		case <-sub.idle:
+		case <-sub.exited:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }

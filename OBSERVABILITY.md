@@ -107,11 +107,12 @@ What a limit leaves out is counted where it happens, and read on demand:
 | Call | Counts |
 |---|---|
 | `Agent.EventStats(fs)` | `Refused`: the events of the polls the agent left out beyond `Config.MaxEvents`. `Coalesced`, `Dropped`: the transitions a handler did not get because it had fallen behind |
-| `Agent.DroppedObservations()` | the log records and `Metrics.OnPoll` calls dropped because 64 already waited for the agent's observation goroutine |
-| `Scheduler.Stats()` | the same, for one `schedule.Scheduler` |
+| `Agent.DroppedObservations()` | the log records and `Metrics.OnPoll` and `Metrics.OnResponse` calls dropped because 64 already waited for the agent's observation goroutine, or because the agent was closed |
+| `Scheduler.Stats()` | the same, for one `schedule.Scheduler`; `Dropped` also counts the transitions `Close` discarded |
 | `NotificationHandler.BusyAnswers()` | the notifications answered 503 at once because another of their subscription was being handled |
 | `Advertisement.WriteErrors()`, `Advertisement.DroppedLogRecords()` | the packets the transport did not write (logged one record at a time, with the count so far); the log records dropped because 16 already waited for the `Logger` |
-| `Server.Stats()` | `RefusedResources`: the resources clients were refused beyond `Config.MaxDeviceResources`. `TrimmedResources`: the items of lists clients post to that the server deleted to keep `Config.MaxListItems`. `RefusedNotificationURIs`: the notificationURIs `Config.NotificationURIAllowed` refused, at a POST or PUT and before deliveries. `NotificationSlotTimeouts`: the attempts to deliver a notification that found no slot within 30 s, of their owner's share or of `Config.NotificationWorkers`. `EventStatusWriteTimeouts`: the writes of an event's status that did not finish within 30 s |
+| `discovery.BrowseDroppedLogRecords()` | the log records of every `Browse` dropped because 16 already waited for its `Logger`, or because its browsing had ended |
+| `Server.Stats()` | `RefusedResources`: the resources clients were refused beyond `Config.MaxDeviceResources`. `TrimmedResources`: the items of lists clients post to that the server deleted to keep `Config.MaxListItems`. `RefusedNotificationURIs`: the notificationURIs `Config.NotificationURIAllowed` refused, at a POST or PUT and before deliveries. `NotificationSlotTimeouts`: the attempts to deliver a notification that found no slot within 30 s, of their owner's share or of `Config.NotificationWorkers`. `EventStatusWriteTimeouts`: the writes of an event's status that did not finish within 30 s. `DroppedEventTransitions`: the transitions `EventMetrics` was not told of, beyond its queue of 256 or discarded by `Close`. `DiscardedStatusWrites`: the event status writes `Close` discarded. `DiscardedNotifications`: the subscriptions whose notification `Close` cut short. `WithheldNotifications`: the notifications not sent because the owner of the subscription is a device the server has no record of |
 
 ### A Prometheus adapter, in your code
 

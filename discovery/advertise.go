@@ -287,7 +287,8 @@ func (a *Advertisement) writeFailed(format string, arg any, err error) {
 func (a *Advertisement) WriteErrors() uint64 { return a.writeErrors.Load() }
 
 // DroppedLogRecords returns the log records dropped because logQueue (16)
-// records already waited for the Logger. Since v0.15.0.
+// records already waited for the Logger, or because the advertisement was
+// closed (since v0.17.0). Since v0.15.0.
 func (a *Advertisement) DroppedLogRecords() uint64 { return a.logs.Dropped() }
 
 // closeTransport closes the transport on a goroutine of its own, counted
