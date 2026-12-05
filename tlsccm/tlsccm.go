@@ -49,7 +49,8 @@ type Options struct {
 	// for peers whose TLS has no CCM_8 (such as crypto/tls).
 	AllowGCM bool
 	// HandshakeTimeout bounds a handshake: 10s when zero; negative is
-	// ErrConfiguration.
+	// ErrConfiguration. For a listener it runs from before the
+	// connection's RemoteAddr (see NewListener).
 	HandshakeTimeout time.Duration
 	// MaxPendingPerSource bounds the connections of one source that a
 	// listener holds before Accept returns them (see NewListener): 64 when
@@ -164,18 +165,26 @@ func NewHTTPClient(device tls.Certificate, roots *x509.CertPool, o Options) *htt
 // Options.MaxPendingPerSource (64) of them from one source, so that it
 // takes 16 sources to hold every place: an IPv4 address, or the /64 prefix of an IPv6
 // address, since one IPv6 host commonly has a whole /64 (an IPv4 address
-// mapped into IPv6 is the IPv4 address). A connection over either bound is
-// closed as soon as it is accepted, and logged. A connection holds its
-// place in its handshake for Options.HandshakeTimeout at most: the
-// handshake runs no code of the application, and the timeout closes the
-// connection. The Logger is
+// mapped into IPv6 is the IPv4 address). The goroutine that accepts calls
+// no method of a connection: each connection given a place has a
+// goroutine of its own, which calls its RemoteAddr, then takes the share
+// of its source, then runs the handshake. A connection over the share is
+// closed there; one over the 1024 is closed on one of at most 64
+// goroutines that close the connections refused (when all 64 are still in
+// a Close, the next one waits for one of them or for a place, whichever
+// comes first). Both are logged. A connection holds its place for
+// Options.HandshakeTimeout at most, its RemoteAddr included: the handshake
+// runs no code of the application but the methods of the connection, and
+// the timeout closes the connection. A panic in a method of a connection,
+// or runtime.Goexit in one, ends that connection only, and is logged. The
+// Logger is
 // called on a goroutine of its own, in order, after the connection is
 // closed: a Logger that does not keep up loses entries (at most 64 wait,
 // and the number lost is logged), one that panics loses its entry, and
 // neither holds a connection.
 //
-// Close closes the inner listener and the connections in their handshake
-// on a goroutine of its own, and waits at most a second for that and for
+// Close closes the inner listener, and the connections in their handshake,
+// on goroutines of their own, and waits at most a second for that and for
 // the goroutines of the listener, then at most a second for a call of the
 // Logger in progress. It relies on the inner listener's Close to end a
 // blocked Accept, and on a connection's Close to end its reads and

@@ -16,11 +16,14 @@ import (
 // sourceListener gives each connection it accepts on loopback the remote
 // address its client registered for its port (from), so that a test has
 // peers of several addresses, IPv4 and IPv6, on one loopback address.
-// Accept waits for the registration, for stepWait at most.
+// Accept waits for the registration, for stepWait at most. decided holds
+// the ports of the connections the listener of NewListener has decided on
+// (testHookAddr).
 type sourceListener struct {
 	net.Listener
 	mu      sync.Mutex
 	from    map[int]netip.Addr
+	decided map[int]bool
 	changed chan struct{}
 }
 
@@ -56,6 +59,44 @@ func (l *sourceListener) register(local net.Addr, ip netip.Addr) {
 	l.changed = make(chan struct{})
 }
 
+// decide records that the listener of NewListener decided on the
+// connection of the address a: it took the share of its source, or
+// refused it (testHookAddr).
+func (l *sourceListener) decide(a net.Addr) {
+	ta, ok := a.(*net.TCPAddr)
+	if !ok {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.decided[ta.Port] = true
+	close(l.changed)
+	l.changed = make(chan struct{})
+}
+
+// waitDecided waits, stepWait at most, until the listener of NewListener
+// has decided on the connection of the client at local: the connections
+// of a test take the shares of their sources in the order they are opened.
+func (l *sourceListener) waitDecided(t *testing.T, local net.Addr) {
+	t.Helper()
+	port := local.(*net.TCPAddr).Port
+	deadline := time.After(stepWait)
+	for {
+		l.mu.Lock()
+		done := l.decided[port]
+		changed := l.changed
+		l.mu.Unlock()
+		if done {
+			return
+		}
+		select {
+		case <-changed:
+		case <-deadline:
+			t.Fatalf("the listener did not decide on the connection of port %d within %v", port, stepWait)
+		}
+	}
+}
+
 // sourceConn is a connection with another remote address.
 type sourceConn struct {
 	net.Conn
@@ -72,7 +113,11 @@ func listenSources(t *testing.T, c testCerts, o Options) (net.Listener, *sourceL
 	if err != nil {
 		t.Fatal(err)
 	}
-	sl := &sourceListener{Listener: inner, from: map[int]netip.Addr{}, changed: make(chan struct{})}
+	sl := &sourceListener{Listener: inner, from: map[int]netip.Addr{}, decided: map[int]bool{}, changed: make(chan struct{})}
+	testHookAddr = sl.decide
+	// Reset once the listener is closed: Cleanup runs its functions last
+	// first.
+	t.Cleanup(func() { testHookAddr = nil })
 	l, err := NewListener(sl, c.server, c.roots, o)
 	if err != nil {
 		t.Fatal(err)
@@ -91,11 +136,13 @@ func listenSources(t *testing.T, c testCerts, o Options) (net.Listener, *sourceL
 	return l, sl, inner.Addr().String(), accepted
 }
 
-// dialSilentFrom opens a TCP connection to addr from ip that says nothing.
+// dialSilentFrom opens a TCP connection to addr from ip that says nothing,
+// and waits until the listener has decided on it.
 func dialSilentFrom(t *testing.T, sl *sourceListener, addr, ip string) net.Conn {
 	t.Helper()
 	conn := dialTCP(t, addr)
 	sl.register(conn.LocalAddr(), netip.MustParseAddr(ip))
+	sl.waitDecided(t, conn.LocalAddr())
 	return conn
 }
 

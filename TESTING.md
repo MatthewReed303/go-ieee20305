@@ -203,14 +203,23 @@ after
 the held code are left, none of the library waits for them, and none is
 left once it returns.
 
-`tlsccm` (C1, C5, C6 for its handshakes and its `Logger`):
+`tlsccm` (C1, C5, C6 for its handshakes, the methods of its inner
+listener's connections and its `Logger`):
 `TestListenerPendingHandshakeBound`, `TestLogLaneDrops` and the share
-tests of L12, and `TestStalledPeersAndTheirTimers`; C10
-`TestAnInnerCloseThatFails`, `TestAConnectionThatFailsInItsHandshake`;
-C11 `TestCloseWithHeldApplicationCode` (the inner `Accept` and `Close`, a
-handshake's `Read`, its `Close` by the timer and by `Close`, the
-`Logger`), `TestConnectionsAcceptedAsCloseBegins`; the handshake against
-its timer, in both orders, `TestAHandshakeAndItsTimer`.
+tests of L12, `TestStalledPeersAndTheirTimers`,
+`TestAddressesAreTakenOnTheirConnections` and
+`TestAHeldCloseHoldsNoOtherConnection` (a connection's `RemoteAddr` or
+`Close` that holds holds no other connection),
+`TestConnectionsWaitingForTheirAddress`,
+`TestRefusedConnectionsWithAHeldClose`; C10 `TestAnInnerCloseThatFails`,
+`TestAConnectionThatFailsInItsHandshake`, `TestConnectionMethodsThatFail`
+(a panic and `runtime.Goexit` in a connection's `RemoteAddr` and
+`Close`); C11 `TestCloseWithHeldApplicationCode` (the inner `Accept` and
+`Close`, a handshake's `Read`, its `Close` by the timer and by `Close`,
+the `Logger`), `TestRefusedConnectionsWithAHeldClose`,
+`TestConnectionsAcceptedAsCloseBegins`, `TestConnectionsAsCloseBegins`;
+the handshake against its timer, in both orders,
+`TestAHandshakeAndItsTimer`.
 
 ### Goroutine leaks
 

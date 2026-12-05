@@ -6,6 +6,46 @@ section of the version below, up to the `---` that ends it, is the
 release's notes. The notes of tlsccm v0.1.0 to v0.4.1 are in the sections
 of the go-ieee20305 releases they came with ([../RELEASE.md](../RELEASE.md)).
 
+## v0.7.0
+
+**Date:** 2026-12-05
+**Previous release:** v0.6.0
+
+Requires **Go 1.26.8+**, [go-ieee20305 v0.10.0](../RELEASE.md#v0100), `golang.org/x/crypto` v0.58.0. The listener runs the methods of the inner listener's connections on the goroutine of each connection, or on a bounded set of goroutines that close refused connections, never on the goroutine that accepts, and contains a panic or `runtime.Goexit` in them (otfabric/engineering policy 1.9, CONC-R01 and CONC-R02, rows C1, C5, C10 and C11 of the callback isolation tests). No change to the API (gorelease against v0.6.0: compatible); four behaviours change, under Breaking.
+
+### Breaking
+
+- **A connection's `RemoteAddr` runs on the connection's own goroutine, within `HandshakeTimeout`, and the share of its source is taken after it.** The goroutine that accepts calls no method of a connection: it gives each connection a place among the 1024 and a goroutine, which calls `RemoteAddr`, takes the share of the source, and runs the handshake. A connection holds its place while its `RemoteAddr` runs, and `HandshakeTimeout` bounds `RemoteAddr` and the handshake together: at the timeout the connection is closed, as a handshake that does not complete is. Of several connections of one source over its share, the one refused is the one whose `RemoteAddr` returns last, no longer the one accepted last.
+
+  Who notices: an inner listener whose connections do work in `RemoteAddr`, such as reading a header that carries the client's address. That work now counts against the 1024 places and against `HandshakeTimeout` (10 s by default); raise `HandshakeTimeout` if it can take longer:
+
+  ```go
+  l, err := tlsccm.NewListener(inner, serverCert, deviceCAs, tlsccm.Options{HandshakeTimeout: 20 * time.Second})
+  ```
+
+- **A connection over the bound of 1024 is closed on a goroutine of its own**, one of at most 64 at once, and logged with the address its `RemoteAddr` returns after the `Close`. When all 64 are still in a `Close`, the next connection over the bound waits for one of them, or for a place among the 1024, which it then takes. A connection over the share of its source is closed on its own goroutine. The log entries are unchanged ("refused a connection from …").
+- **A panic in a connection's `RemoteAddr` or `Close`, or `runtime.Goexit` in one, ends that connection only.** The connection is closed, its place released, and the failure logged at Warn: `a connection failed: net.Conn.Close did not return normally: <value>`, or `a connection failed: net.Conn.RemoteAddr ended its goroutine (runtime.Goexit)`; a panic in `RemoteAddr` before the handshake is logged as its failure (`TLS handshake error from an unknown address: net.Conn.RemoteAddr did not return normally: <value>`). `runtime.Goexit` in a connection during its handshake, which v0.6.0 closed without a log entry, is logged in the same way. Before, a panic in a connection's `RemoteAddr`, or in its `Close` outside its handshake, went up to the runtime.
+- **`Close` closes the inner listener and the connections in their handshake on separate goroutines**, and goes on to the next connection when the `Close` of one ends its goroutine. Before, the connections in their handshake were closed once the inner listener's `Close` had returned, and none was when that `Close`, or the `Close` of a connection before them, ended its goroutine. The bound of `Close` (a second, then an error matching `ieee20305.ErrTimeout`) is unchanged; `AbandonedCallbacks` now also counts the goroutines left in a connection's `RemoteAddr` and in the `Close` of a refused connection.
+
+Consumer assessment (`go.mod` files of the organisation that require this module):
+
+- `otfabric/ieee20305ctl` (tlsccm v0.6.0): its server calls `NewListener` over its connection limit (`internal/conn/limit.go`) on a TCP listener. Its connections' `RemoteAddr` and `Close` return at once (the `Close` frees a slot without waiting). No code change; it has the new behaviour once it requires v0.7.0.
+- `otfabric/ieee20305-interop` (adapter `own/go-ieee20305`, tlsccm v0.6.0): `NewListener` on a TCP listener with a `Logger`. No code change; the new entries above go to that `Logger`.
+- `interop/` of this repository (`replace ../tlsccm`): `NewListener` on a TCP listener in its tests. No change.
+
+None of them has an inner listener whose connections do work in `RemoteAddr`.
+
+### Tests
+
+- `conncode_internal_test.go` (`testing/synctest`; connections whose methods hold, panic or call `runtime.Goexit`): `TestAHeldCloseHoldsNoOtherConnection` (C1: a connection over the share of its source whose `Close` holds; a connection of another source has its `RemoteAddr` called); `TestConnectionMethodsThatFail` (C10: a panic and `runtime.Goexit` in `RemoteAddr`, in the `Close` of a connection over the bound and over the share, in the `RemoteAddr` after it, and in the `Close` by `Close` of three connections in their handshake; each is closed, counted and logged, and the connections after it are refused or accepted as before); `TestConnectionsWaitingForTheirAddress` (C5, C6: eight connections whose `RemoteAddr` waits hold the eight places on their own goroutines, 20 more are refused at once, and at `HandshakeTimeout` the eight are closed and a device is accepted); `TestRefusedConnectionsWithAHeldClose` (C1, C5, C11: at most `maxRefusing` refused connections in their `Close`; the next waits, and is refused when one returns or takes a place released; `Close` returns at its bound and `AbandonedCallbacks` counts the goroutines left, then 0); `TestAListenerOfOtherConnections` (connections that are not of the TLS copy are handed to `Accept` without a handshake, and refused at the bound).
+- `addr_test.go`: `TestAddressesAreTakenOnTheirConnections` (C1: a connection whose `RemoteAddr` returns at once is handshaken at once, with one and with three connections before it whose `RemoteAddr` waits for a header; `testing/synctest` over pipes).
+- `lastout_internal_test.go`: `TestConnectionsAsCloseBegins` (a connection whose goroutine starts after `Close` is closed without its `RemoteAddr`; one that `Accept` receives as `Close` begins is closed); `TestStartedSinceLeavesOutCleanups` (the goroutine check of the C11 tests leaves out the runtime's goroutines that run cleanups, which the runtime starts when it needs them); `TestAConnectionThatFailsInItsHandshake` now also checks the count and the log entry of `runtime.Goexit`.
+- The share tests of v0.5.0 wait, for each connection, until the listener has taken its address, so that connections take the shares in the order they are opened.
+
+`TestAddressesAreTakenOnTheirConnections`, `TestAHeldCloseHoldsNoOtherConnection`, `TestConnectionsWaitingForTheirAddress`, `TestRefusedConnectionsWithAHeldClose` and each case of `TestConnectionMethodsThatFail` fail on v0.6.0.
+
+---
+
 ## v0.6.0
 
 **Date:** 2026-12-04

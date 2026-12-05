@@ -116,11 +116,56 @@ func (c *heldConn) SetDeadline(time.Time) error      { return nil }
 func (c *heldConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *heldConn) SetWriteDeadline(time.Time) error { return nil }
 
+// startedSince returns the goroutines started since before that still
+// exist, but those of the runtime that run cleanups and finalizers: the
+// runtime starts them when it needs them, and they show in a dump while
+// they run one.
+func startedSince(before leakcheck.Snapshot) []leakcheck.Goroutine {
+	var left []leakcheck.Goroutine
+	for _, g := range before.Leaked(0) {
+		if !strings.Contains(g.Stack, "\nruntime.runCleanups(") && !strings.Contains(g.Stack, "\nruntime.runFinalizers(") {
+			left = append(left, g)
+		}
+	}
+	return left
+}
+
+// A goroutine of the runtime that runs a cleanup is not one a test
+// started.
+func TestStartedSinceLeavesOutCleanups(t *testing.T) {
+	before := leakcheck.Take()
+	running, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	func() { // obj is unreachable once this returns
+		obj := new([64]byte)
+		runtime.AddCleanup(obj, func(running chan struct{}) {
+			close(running)
+			<-release
+		}, running)
+	}()
+	deadline := time.Now().Add(stepWait)
+	for {
+		runtime.GC()
+		select {
+		case <-running:
+		case <-time.After(10 * time.Millisecond):
+			if time.Now().Before(deadline) {
+				continue
+			}
+			t.Fatal("the cleanup did not run")
+		}
+		break
+	}
+	if left := startedSince(before); len(left) != 0 {
+		t.Errorf("%s", leakcheck.Report(left))
+	}
+}
+
 // onlyHeld checks that the goroutines started since before are n, each
 // with frame in its stack.
 func onlyHeld(t *testing.T, before leakcheck.Snapshot, frame string, n int) {
 	t.Helper()
-	left := before.Leaked(0)
+	left := startedSince(before)
 	ok := len(left) == n
 	for _, g := range left {
 		ok = ok && strings.Contains(g.Stack, frame)
@@ -288,7 +333,7 @@ func TestConnectionsAcceptedAsCloseBegins(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			<-addr // the accept loop reserves a place for conn
+			<-addr // the goroutine of conn takes its address
 			closed := make(chan error, 1)
 			go func() { closed <- nl.Close() }()
 			synctest.Wait()
@@ -299,6 +344,65 @@ func TestConnectionsAcceptedAsCloseBegins(t *testing.T) {
 			if !conn.closed.Load() {
 				t.Error("the connection whose handshake started after Close is open")
 			}
+		})
+	})
+}
+
+// A connection whose goroutine starts once Close has begun is closed
+// without its RemoteAddr or a handshake; one that Accept receives as Close
+// begins is closed, and Accept returns net.ErrClosed.
+func TestConnectionsAsCloseBegins(t *testing.T) {
+	c := newTestCerts(t)
+	t.Run("goroutine after Close", func(t *testing.T) {
+		defer func() { testHookStarted = nil }()
+		synctest.Test(t, func(t *testing.T) {
+			start := make(chan struct{})
+			testHookStarted = func() { <-start }
+			h := newHeldListener(nil)
+			conn := newFakeConn(2, nil)
+			conn.seen = make(chan struct{}, 1)
+			h.conns <- conn
+			nl, err := NewListener(h, c.server, c.roots, Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			closed := make(chan error, 1)
+			go func() { closed <- nl.Close() }()
+			synctest.Wait()
+			close(start)
+			if err := <-closed; err != nil {
+				t.Errorf("Close = %v", err)
+			}
+			if !conn.isClosed() {
+				t.Error("the connection is open")
+			}
+			select {
+			case <-conn.seen:
+				t.Error("its RemoteAddr was called")
+			default:
+			}
+		})
+	})
+	t.Run("Accept as Close begins", func(t *testing.T) {
+		defer func() { testHookAccepted = nil }()
+		synctest.Test(t, func(t *testing.T) {
+			c := newTestCerts(t) // valid from the time of the bubble
+			nl, _, dial := pipeListener(t, c, Options{})
+			testHookAccepted = func() { _ = nl.Close() }
+			got := accepting(nl)
+			server, client := dial(nil)
+			_, done := clientHandshake(c, client)
+			if err := <-done; err != nil {
+				t.Fatalf("the client's handshake: %v", err)
+			}
+			if conn := <-got; conn != nil {
+				t.Errorf("Accept returned %v as Close began", conn)
+			}
+			if !server.closed.Load() {
+				t.Error("the connection is open")
+			}
+			_ = client.Close()
 		})
 	})
 }
@@ -508,14 +612,15 @@ func TestStalledPeersAndTheirTimers(t *testing.T) {
 
 // C10. A connection whose Read panics or ends the goroutine in its
 // handshake: the handshake fails, the connection is closed, and its place
-// and its timer are released.
+// and its timer are released. Both are counted and logged.
 func TestAConnectionThatFailsInItsHandshake(t *testing.T) {
 	c := newTestCerts(t)
 	for _, tc := range []struct {
 		name string
 		fail func()
 		log  string
-	}{{"panic", func() { panic("read") }, "net.Conn"}, {"Goexit", runtime.Goexit, ""}} {
+	}{{"panic", func() { panic("read") }, "TLS handshake error from pipe: net.Conn did not return normally: read"},
+		{"Goexit", runtime.Goexit, "a connection failed: net.Conn ended its goroutine (runtime.Goexit)"}} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				nl, log, dial := pipeListener(t, c, Options{HandshakeTimeout: time.Second})
@@ -527,9 +632,11 @@ func TestAConnectionThatFailsInItsHandshake(t *testing.T) {
 				if r, h, p := state(nl); r != 1 || h != 0 || p != 0 {
 					t.Errorf("running %d, handshaking %d, places %d; want 1, 0, 0", r, h, p)
 				}
-				lines := log.got()
-				if tc.log == "" && len(lines) != 0 || tc.log != "" && (len(lines) != 1 || !strings.Contains(lines[0], tc.log)) {
+				if lines := log.got(); len(lines) != 1 || !strings.Contains(lines[0], tc.log) {
 					t.Errorf("logged %q", lines)
+				}
+				if n := failedOf(nl); n != 1 {
+					t.Errorf("counted %d failed calls, want 1", n)
 				}
 				_ = client.Close()
 				_ = nl.Close()

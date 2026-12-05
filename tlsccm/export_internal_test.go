@@ -68,3 +68,7 @@ func goroutinesWith(frames ...string) []string {
 	}
 	return out
 }
+
+// failedOf returns the calls of a method of a connection that a listener
+// of NewListener counted as failed: a panic, or runtime.Goexit.
+func failedOf(nl net.Listener) uint64 { return nl.(*listener).failed.Load() }
