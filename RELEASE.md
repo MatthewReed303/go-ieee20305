@@ -6,6 +6,72 @@ ends it, is the release's notes. Before v1.0.0 a minor release may change the
 API. From v0.5.0 the nested module tlsccm is released on its own, with its
 notes in [tlsccm/RELEASE.md](tlsccm/RELEASE.md).
 
+## v0.18.0
+
+**Date:** 2026-12-05
+**Previous release:** v0.17.0
+
+### Summary
+
+A `client.Client` no longer runs the `Metrics` and `Logger` of the
+application on the goroutine of its calls, and no longer waits without a
+bound for a `RetryPolicy` of the application. Its `Metrics` and `Logger`
+run on an observation goroutine of the client's, from a bounded queue
+that drops and counts; a `RetryPolicy` of the application is waited for
+one second at most, then abandoned and counted, and the request is not
+sent again. An agent's poll loop, which makes its calls through its
+`Client`, goes on while these block.
+
+### Breaking
+
+gorelease against v0.17.0: compatible, three additions (`Client.DroppedObservations`, `Client.AbandonedCallbacks`, `Client.AbandonedTotal`). No option restores the behaviour this release removes. These behaviours change:
+
+- client: **`Metrics` (and `AttemptMetrics.OnRetry`) and the `Logger` run on the client's observation goroutine**, one at a time and in order, from a queue of 64; a call or record that finds it full is dropped and counted (`Client.DroppedObservations`). The goroutine runs only while calls or records wait for it.
+  - Before: they ran on the goroutine of the call of the client (a `Get`, a `Post`, …), which waited for them; one that blocked held the call, and an agent's polls with it.
+  - Now: a `Metrics` method or a record may come after the call of the client returned.
+  - Who notices: code that reads its `Metrics` right after a call of the client returns, as tests do; wait for the counts instead. A test in a `testing/synctest` bubble can call `synctest.Wait`.
+- client: **a `RetryPolicy` of the application runs on a goroutine of its own, and the call waits for its answer one second at most, and no longer than its context.** One that has not answered by then is abandoned and counted (`Client.AbandonedCallbacks` while it runs, `Client.AbandonedTotal`), logged at Warn level, and the default applies: the request is not sent again, and the call returns its error. One that panics or calls `runtime.Goexit` is logged with its stack, and the default applies. `ieee20305.NoRetry` and `ieee20305.ExponentialBackoff` are the library's and still run on the goroutine of the call.
+  - Before: the call waited for it as long as it ran; a panic reached the caller of the client, and a `runtime.Goexit` ended the caller's goroutine.
+  - Who notices: a `RetryPolicy` that takes longer than one second to decide (its answer is not used), or code that recovers the panics of its `RetryPolicy` around the calls of the client.
+
+Migration:
+
+```go
+c, err := client.New(client.Config{Server: url, HTTPClient: hc, Metrics: m, Logger: log, RetryPolicy: p})
+// After the calls, what the client did not tell or wait for:
+dropped := c.DroppedObservations() // Metrics calls and log records beyond 64 waiting
+gone := c.AbandonedTotal()         // calls of p the client stopped waiting for (1 s)
+```
+
+Consumers in the organisation (the org go.mod search finds ieee20305ctl and ieee20305-interop; the sast-triage probe modules are not consumers):
+
+- ieee20305ctl: its `client.Config` (`internal/conn/conn.go:164`) sets no `Metrics`, `Logger` or `RetryPolicy`, and its agent's `Client` is that one: no change. Its agent's `Metrics` and `Logger` are the agent's, unchanged since v0.17.0.
+- ieee20305-interop (`own/go-ieee20305/client.go:55`): sets no `Metrics`, `Logger` or `RetryPolicy`: no change.
+- No other repository of the organisation imports the module.
+
+### Added
+
+- client: `Client.DroppedObservations`, `Client.AbandonedCallbacks`, `Client.AbandonedTotal`.
+
+### Documentation
+
+- ARCHITECTURE.md ("Application code": the client's `HTTPClient`, `Metrics` and `Logger`, `RetryPolicy`; the agent's poll loop), TESTING.md (the `client.Client` rows), API.md, OBSERVABILITY.md (Counters; Callbacks, where the `agent.Metrics` row now says that `OnResponse` runs on the observation goroutine, as it does since v0.17.0, and the `Logger` row names the browser).
+
+### Tests
+
+Each fails on v0.17.0.
+
+| Row | Test | On v0.17.0 |
+|---|---|---|
+| C1, C8 | `TestCallsGoOnWhileMetricsAndLoggerBlock` (Metrics, Logger): 100 calls of `Get` while one blocks | "100 calls of Get do not return while the Metrics blocks" (and the Logger) |
+| C1 | `TestPollsGoOnWhileTheClientMetricsBlock` (agent): the `Metrics` of the agent's `Client` held | "0 polls in 10s (PollRate 1s); B1 reached its handler: false" |
+| C1, C6 | `TestARetryPolicyThatDoesNotAnswerIsAbandoned` | "Get does not return while its RetryPolicy does not answer" |
+| C1, C6 | `TestARetryPolicyIsWaitedForWithinTheContext` | the call does not end with its context (the bubble deadlocks) |
+| C10 | `TestARetryPolicyThatFailsIsLogged` (panic, goexit) | the panic reaches the caller; `runtime.Goexit` ends the caller's goroutine |
+| C10 | `TestMetricsThatEndTheirGoroutineAreReported` | "test executed panic(nil) or runtime.Goexit": the `Metrics` ends the caller's goroutine |
+
+---
+
 ## v0.17.0
 
 **Date:** 2026-12-05
