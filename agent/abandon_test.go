@@ -76,7 +76,7 @@ func (g *gate) hold() {
 }
 
 // closeAndCheck closes a while application code is held on gate g, and
-// checks that Close returns at once, counts the held code, leaves no
+// checks that Close returns within closeDrainWait, counts the held code, leaves no
 // goroutine started since before but the held one, and that it is counted
 // no more once released.
 func closeAndCheck(t *testing.T, before leakcheck.Snapshot, a *Agent, g *gate, what string) {
@@ -93,6 +93,7 @@ func closeAndCheck(t *testing.T, before leakcheck.Snapshot, a *Agent, g *gate, w
 		a.Close()
 		close(closed)
 	}()
+	time.Sleep(closeDrainWait)
 	synctest.Wait()
 	select {
 	case <-closed:
@@ -264,7 +265,8 @@ func TestRunEndsTheMeteringWhileItSleeps(t *testing.T) {
 	})
 }
 
-// C4. A handler that calls Close returns from it at once, and so does a
+// C4. A handler that calls Close returns from it within closeDrainWait
+// (Close waits that long at most for the handler to finish), and so does a
 // handler that waits for a Close it started on another goroutine.
 func TestCloseFromAHandlerDoesNotWaitForIt(t *testing.T) {
 	for _, indirect := range []bool{false, true} {
@@ -292,11 +294,12 @@ func TestCloseFromAHandlerDoesNotWaitForIt(t *testing.T) {
 				if err := a.Start(context.Background()); err != nil {
 					t.Fatal(err)
 				}
+				time.Sleep(closeDrainWait)
 				synctest.Wait()
 				select {
 				case <-returned:
 				default:
-					t.Fatal("Close called from a handler did not return")
+					t.Fatal("Close called from a handler did not return within closeDrainWait")
 				}
 				if n := a.AbandonedCallbacks(); n != 0 {
 					t.Errorf("AbandonedCallbacks = %d once the handler returned, want 0", n)

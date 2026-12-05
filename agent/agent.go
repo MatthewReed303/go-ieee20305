@@ -197,6 +197,10 @@ type Agent struct {
 	notifyOnce    sync.Once
 	notifyHandler http.Handler
 
+	// drainOnce makes the first Close drain the event loops (drainLoops);
+	// the others wait for that.
+	drainOnce sync.Once
+
 	// goroutines are the agent's own: the event loops, the lanes and
 	// Run's mirror (see Close).
 	goroutines track.Goroutines
@@ -271,10 +275,15 @@ func New(cfg Config) (*Agent, error) {
 }
 
 // Close stops the agent: a Run in progress returns an error that matches
-// ieee20305.ErrClosed, and the scheduling of events stops. Close ends the
+// ieee20305.ErrClosed, and the scheduling of events stops. Close first
+// lets the handlers of the events take the transitions already queued for
+// them, for closeDrainWait (1 s) at most, with the agent's context, so
+// that their Responses are posted; the transitions still queued then are
+// discarded and counted (EventStats, Dropped). Close then ends the
 // context of the agent's work, and waits until none of the agent's
 // goroutines runs code of the library, which does not block once the agent
-// is closed. It does not wait for code of the application: a goroutine of
+// is closed. Log records and Metrics calls after that are dropped and
+// counted (DroppedObservations). It does not wait for code of the application: a goroutine of
 // the agent that is in it when Close returns is abandoned, and counted by
 // AbandonedCallbacks until it ends. Run closes the agent when it returns.
 //
@@ -288,10 +297,13 @@ func New(cfg Config) (*Agent, error) {
 // more, polls AbandonedCallbacks after Close.
 //
 // Close may be called more than once, from several goroutines at once, and
-// from code of the application, which it does not wait for. Since v0.12.0
-// Close does not wait for handlers that are running; before, it waited for
-// them, and Run waited for Readings.
+// from code of the application, which it does not wait for beyond
+// closeDrainWait. Since v0.12.0 Close does not wait for handlers that are
+// running; before, it waited for them, and Run waited for Readings. Before
+// v0.17.0 Close discarded the transitions queued for the handlers at once,
+// and counted none.
 func (a *Agent) Close() {
+	a.drainOnce.Do(a.drainLoops)
 	a.cancel()
 	a.closeLoops()
 	a.closeLanes()

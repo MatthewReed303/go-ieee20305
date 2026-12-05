@@ -222,12 +222,15 @@ type eventLoop struct {
 	// (Config.MaxEvents). Both are guarded by Agent.mu.
 	best any
 	left uint64
+	// flush is taken by the loop when it handles no transition
+	// (drainLoops).
+	flush chan struct{}
 }
 
 func (a *Agent) newLoops(seed uint64) {
 	for i := range eventSets {
 		set := &eventSets[i]
-		l := &eventLoop{set: set}
+		l := &eventLoop{set: set, flush: make(chan struct{})}
 		l.sched = schedule.New(schedule.Options{Clock: a.clock, Seed: seed, Randomize: true, Conflicts: set.conflicts,
 			MaxEvents: a.cfg.MaxEvents})
 		ch, _ := l.sched.Subscribe()
@@ -237,8 +240,33 @@ func (a *Agent) newLoops(seed uint64) {
 	}
 }
 
+// closeDrainWait bounds how long Close lets the handlers of the events take
+// the transitions queued for them.
+var closeDrainWait = time.Second
+
+// drainLoops stops the scheduling of the events, and lets each loop take
+// and handle the transitions queued for it, for closeDrainWait at most in
+// all.
+func (a *Agent) drainLoops() {
+	ctx, cancel := context.WithTimeout(context.Background(), closeDrainWait)
+	defer cancel()
+	for _, l := range a.loops {
+		if l.sched.Drain(ctx) != nil {
+			return
+		}
+		// The loop has taken every transition: once it takes flush, it has
+		// handled them.
+		select {
+		case l.flush <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
 // closeLoops ends the scheduling of the events: each loop ends once it has
-// handled what it was handling (Close does not wait for that).
+// handled what it was handling (Close does not wait for that). The
+// transitions not yet taken are dropped and counted (EventStats).
 func (a *Agent) closeLoops() {
 	for _, l := range a.loops {
 		l.sched.Close()
@@ -396,12 +424,19 @@ func (a *Agent) runLoop(l *eventLoop, ch <-chan schedule.Transition, t *track.Go
 		go a.runLoop(l, ch, nt)
 	}()
 	handle := l.set.handler(&a.cfg)
-	for tr := range ch {
-		t.Enter()
-		a.handle(l, handle, tr)
-		t.Leave()
+	for {
+		select {
+		case tr, ok := <-ch:
+			if !ok {
+				ended = true
+				return
+			}
+			t.Enter()
+			a.handle(l, handle, tr)
+			t.Leave()
+		case <-l.flush:
+		}
 	}
-	ended = true
 }
 
 // handle passes the transition t to the handler of l, and posts the
@@ -612,8 +647,8 @@ func (a *Agent) Events(fs FunctionSet) []schedule.Event {
 // from New on: Refused counts the events of the polls the agent left out
 // because it kept Config.MaxEvents events (an event the server goes on
 // listing is counted at each poll), and Coalesced and Dropped the
-// transitions the handler did not get because it had fallen behind (see
-// schedule.Stats).
+// transitions the handler did not get because it had fallen behind, or
+// because Close discarded them (see schedule.Stats).
 func (a *Agent) EventStats(fs FunctionSet) schedule.Stats {
 	if fs < 0 || fs >= functionSets {
 		return schedule.Stats{}

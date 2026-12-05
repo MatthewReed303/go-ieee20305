@@ -57,6 +57,9 @@ type Agent struct {
 	// watched are the lists the last poll read, which the agent subscribes
 	// to; subs are its subscriptions, by subscribed href.
 
+	// drainOnce makes the first Close drain the event loops (drainLoops);
+	// the others wait for that.
+
 	// goroutines are the agent's own: the event loops, the lanes and
 	// Run's mirror (see Close).
 
@@ -106,11 +109,11 @@ ActiveDERControls returns the DERControls of IEEE 2030.5 active now, in order of
 func (a *Agent) Close()
 ```
 
-Close stops the agent: a Run in progress returns an error that matches ieee20305.ErrClosed, and the scheduling of events stops. Close ends the context of the agent's work, and waits until none of the agent's goroutines runs code of the library, which does not block once the agent is closed. It does not wait for code of the application: a goroutine of the agent that is in it when Close returns is abandoned, and counted by AbandonedCallbacks until it ends. Run closes the agent when it returns.
+Close stops the agent: a Run in progress returns an error that matches ieee20305.ErrClosed, and the scheduling of events stops. Close first lets the handlers of the events take the transitions already queued for them, for closeDrainWait (1 s) at most, with the agent's context, so that their Responses are posted; the transitions still queued then are discarded and counted (EventStats, Dropped). Close then ends the context of the agent's work, and waits until none of the agent's goroutines runs code of the library, which does not block once the agent is closed. Log records and Metrics calls after that are dropped and counted (DroppedObservations). It does not wait for code of the application: a goroutine of the agent that is in it when Close returns is abandoned, and counted by AbandonedCallbacks until it ends. Run closes the agent when it returns.
 
 What may still run after Close returns is that code only, and the agent's code on the same goroutine until it ends: the handling of a transition of an event (Metrics.OnEvent, the handler of its function set, the Response, the Logger), and Run's metering (Readings, the client's HTTP transport, the Logger). A handler that returns after Close has its Response posted with the agent's context, which Close ended: none is sent. A test, or a host that must know when no code of the agent runs any more, polls AbandonedCallbacks after Close.
 
-Close may be called more than once, from several goroutines at once, and from code of the application, which it does not wait for. Since v0.12.0 Close does not wait for handlers that are running; before, it waited for them, and Run waited for Readings.
+Close may be called more than once, from several goroutines at once, and from code of the application, which it does not wait for beyond closeDrainWait. Since v0.12.0 Close does not wait for handlers that are running; before, it waited for them, and Run waited for Readings. Before v0.17.0 Close discarded the transitions queued for the handlers at once, and counted none.
 
 #### func (Agent) DroppedObservations
 
@@ -118,7 +121,7 @@ Close may be called more than once, from several goroutines at once, and from co
 func (a *Agent) DroppedObservations() uint64
 ```
 
-DroppedObservations returns the log records and Metrics.OnPoll calls the agent dropped because observeQueue (64) of them already waited for the Logger or the Metrics. Since v0.15.0.
+DroppedObservations returns the log records and Metrics.OnPoll calls the agent dropped because observeQueue (64) of them already waited for the Logger or the Metrics, or because the agent was closed (since v0.17.0). Since v0.15.0.
 
 #### func (Agent) EventStats
 
@@ -126,7 +129,7 @@ DroppedObservations returns the log records and Metrics.OnPoll calls the agent d
 func (a *Agent) EventStats(fs FunctionSet) schedule.Stats
 ```
 
-EventStats returns the counters of the events of the function set fs, from New on: Refused counts the events of the polls the agent left out because it kept Config.MaxEvents events (an event the server goes on listing is counted at each poll), and Coalesced and Dropped the transitions the handler did not get because it had fallen behind (see schedule.Stats).
+EventStats returns the counters of the events of the function set fs, from New on: Refused counts the events of the polls the agent left out because it kept Config.MaxEvents events (an event the server goes on listing is counted at each poll), and Coalesced and Dropped the transitions the handler did not get because it had fallen behind, or because Close discarded them (see schedule.Stats).
 
 #### func (Agent) Events
 

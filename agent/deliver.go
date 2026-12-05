@@ -46,7 +46,8 @@ func (a *Agent) closeLanes() {
 
 // DroppedObservations returns the log records and Metrics.OnPoll calls
 // the agent dropped because observeQueue (64) of them already waited for
-// the Logger or the Metrics. Since v0.15.0.
+// the Logger or the Metrics, or because the agent was closed (since
+// v0.17.0). Since v0.15.0.
 func (a *Agent) DroppedObservations() uint64 { return a.obs.Dropped() }
 
 // onPoll reports a poll to Metrics.OnPoll on the observation lane.

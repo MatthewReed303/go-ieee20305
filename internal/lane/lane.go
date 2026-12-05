@@ -64,15 +64,12 @@ func (l *Lane) start(exited bool) {
 	go l.run(w, exited)
 }
 
-// Do queues f, or drops and counts it when Size calls are queued. After
-// Close it drops f without counting it, and reports false.
+// Do queues f, or drops and counts it when Size calls are queued, or
+// after Close, and reports false. Before v0.17.0 a call after Close was
+// not counted.
 func (l *Lane) Do(f func()) bool {
 	l.mu.Lock()
-	if l.closed {
-		l.mu.Unlock()
-		return false
-	}
-	if len(l.queue) >= l.o.Size {
+	if l.closed || len(l.queue) >= l.o.Size {
 		l.mu.Unlock()
 		l.dropped.Add(1)
 		return false
@@ -93,7 +90,8 @@ func (l *Lane) Queued() int {
 	return len(l.queue)
 }
 
-// Dropped returns the calls dropped because the queue was full.
+// Dropped returns the calls dropped because the queue was full, or the lane
+// closed.
 func (l *Lane) Dropped() uint64 { return l.dropped.Load() }
 
 // Close stops taking calls. The goroutine runs those queued, and ends.

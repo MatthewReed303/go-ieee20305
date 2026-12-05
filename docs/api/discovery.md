@@ -198,7 +198,7 @@ DroppedAnswers returns the answers to queries that were dropped because answerQu
 func (a *Advertisement) DroppedLogRecords() uint64
 ```
 
-DroppedLogRecords returns the log records dropped because logQueue (16) records already waited for the Logger. Since v0.15.0.
+DroppedLogRecords returns the log records dropped because logQueue (16) records already waited for the Logger, or because the advertisement was closed (since v0.17.0). Since v0.15.0.
 
 #### func (Advertisement) Service
 
