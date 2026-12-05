@@ -366,12 +366,29 @@ type Config struct {
 	// EndDeviceList. The server creates its resources, without a
 	// Registration until Admin.Register.
 	InBandRegistration bool
-	// AssignedDevicesOnly lets an aggregator register (post the EndDevice
-	// of) only the devices the operator assigned it with
-	// DeviceSpec.ManagedBy. By default an aggregator also registers devices
-	// the server was not given, which it then manages, as aggregators of
-	// CSIP-AUS do for their sites; it never registers a device the
-	// operator gave the server without assigning it to that aggregator.
+	// AggregatorFirstClaim lets an aggregator register (post the EndDevice
+	// of) a device the server was not given (Admin.ProvisionDevice), which
+	// it then manages: the first aggregator to claim an LFDI gets it, as
+	// aggregators of CSIP-AUS enrol the devices of their sites. By default
+	// an aggregator registers only the devices the operator assigned it
+	// (DeviceSpec.ManagedBy), and never, with or without this option, a
+	// device the operator gave the server without assigning it to that
+	// aggregator. Since v0.17.0; before, first claim was the default.
+	//
+	// WARNING: with AggregatorFirstClaim, an aggregator takes any LFDI the
+	// operator has not provisioned yet: it registers, and from then on
+	// acts for, a device it does not manage, which neither the device nor
+	// another aggregator can then take back, up to MaxManagedDevices of
+	// them. Enable it only for aggregators that every party trusts to
+	// claim only the devices of their own sites, and provision the devices
+	// of other parties before they connect.
+	AggregatorFirstClaim bool
+	// AssignedDevicesOnly lets an aggregator register only the devices the
+	// operator assigned it (DeviceSpec.ManagedBy), which is the default
+	// since v0.17.0: set, it overrides AggregatorFirstClaim.
+	//
+	// Deprecated: aggregators register only the devices assigned to them
+	// unless AggregatorFirstClaim.
 	AssignedDevicesOnly bool
 	// ClientLists names, by WADL resource ID, lists of every client that
 	// clients may post to, besides MirrorUsagePointList and ResponseList.
@@ -472,8 +489,8 @@ type Config struct {
 	// raise it for an aggregator whose devices need more.
 	MaxDeviceResources int
 	// MaxManagedDevices caps the devices one aggregator registers that the
-	// server was not given (Admin.ProvisionDevice), which it may unless
-	// AssignedDevicesOnly: a registration beyond it is refused with 403,
+	// server was not given (Admin.ProvisionDevice), which it may with
+	// AggregatorFirstClaim: a registration beyond it is refused with 403,
 	// as a request beyond MaxDeviceResources is, and counted
 	// (Stats.RefusedResources). The devices the operator assigned the
 	// aggregator (DeviceSpec.ManagedBy) do not count. 1000 when zero; no
@@ -486,9 +503,10 @@ type Config struct {
 	// any Node. After a restart, a device the aggregator registered is
 	// still its own, and counts against both caps. A device whose
 	// EndDevice the server finds without a record, as in a store of
-	// v0.10.0 and before, creates no resources until the operator
+	// v0.10.0 and before, creates no resources and is sent no
+	// notifications (Stats.WithheldNotifications) until the operator
 	// provisions it (Admin.ProvisionDevice) or it posts its EndDevice
-	// itself; such devices share one share of the notification workers.
+	// itself.
 	MaxManagedDevices int
 	// EventRetention is how long after its end the server keeps an event in
 	// its scheduler (not in its store): 24 hours when zero.
@@ -1164,6 +1182,12 @@ type Stats struct {
 	// to be tried again after a timeout once the server closed. Since
 	// v0.17.0.
 	DiscardedStatusWrites uint64
+	// WithheldNotifications counts the notifications the server did not
+	// send because the owner of the subscription is a device it has no
+	// record of (see MaxManagedDevices): until the device posts its
+	// EndDevice or the operator provisions it. A cancellation withheld so
+	// deletes its subscription. Since v0.17.0.
+	WithheldNotifications uint64
 	// DiscardedNotifications counts the subscriptions whose notification
 	// Close cut short: one that was to be sent when its drain ended, or
 	// whose delivery was in progress then. Since v0.17.0.

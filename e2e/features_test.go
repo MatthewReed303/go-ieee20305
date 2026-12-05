@@ -241,9 +241,10 @@ func TestSelfDevice(t *testing.T) {
 	}
 }
 
-// An aggregator registers the devices it manages, and acts for them.
+// An aggregator registers the devices it manages, here by first claim
+// (AggregatorFirstClaim), and acts for them.
 func TestAggregatorClient(t *testing.T) {
-	env := newEnv(t, server.Config{})
+	env := newEnv(t, server.Config{AggregatorFirstClaim: true})
 	ctx := context.Background()
 	a := env.srv.Admin()
 	agg := env.pki.device(t, "aggregator")

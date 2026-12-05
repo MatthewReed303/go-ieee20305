@@ -44,12 +44,12 @@ and verification in [INTEROPERABILITY.md](INTEROPERABILITY.md).
   each with at most `Config.NotificationWorkersPerOwner` (an eighth of
   `NotificationWorkers`). The residual is bounded: it takes 8 owners whose
   listeners do not answer to hold every worker, each attempt for one
-  minute at most. Without `AssignedDevicesOnly`, the devices an aggregator
+  minute at most. With `AggregatorFirstClaim`, the devices an aggregator
   registers share its owner; with `InBandRegistration`, every certificate
   the client CAs issue is an owner of its own, so the number of owners is
   only as bounded as the TLS trust configuration.
-- An aggregator registers at most `Config.MaxManagedDevices` (1000)
-  devices the server was not given, and it and every device it manages
+- With `AggregatorFirstClaim`, an aggregator registers at most
+  `Config.MaxManagedDevices` (1000) devices the server was not given, and it and every device it manages
   own at most `Config.MaxDeviceResources` together. The residual is
   bounded: each aggregator, a certificate the operator gave
   `RoleAggregator`, holds one budget, as a device does. The server keeps

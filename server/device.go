@@ -230,6 +230,12 @@ func (s *Server) budgetOf(owner string) string {
 	return owner
 }
 
+// firstClaim reports whether an aggregator registers a device the server
+// was not given (Config.AggregatorFirstClaim).
+func (s *Server) firstClaim() bool {
+	return s.cfg.AggregatorFirstClaim && !s.cfg.AssignedDevicesOnly
+}
+
 // unrecorded reports whether owner is a device the server has no record
 // of (deviceInfo.Unrecorded): it is sent no notifications.
 func (s *Server) unrecorded(owner string) bool {
@@ -406,7 +412,7 @@ func (s *Server) newList(resource string) any {
 //     for it, or a new one with in-band registration (Config);
 //   - an aggregator posts the EndDevice of a device it manages, with its
 //     lFDI: one the operator assigned it (DeviceSpec.ManagedBy), or one
-//     the server was not given, unless Config.AssignedDevicesOnly;
+//     the server was not given, with Config.AggregatorFirstClaim;
 //   - an operator posts any EndDevice: with an lFDI, of a device the
 //     server then knows.
 //
@@ -472,9 +478,9 @@ func (s *Server) createEndDevice(ctx context.Context, r *Request) (string, error
 	}
 	// Of the devices the operator gave the server (an operator too), an
 	// aggregator registers those the operator assigned it alone; of the
-	// others, none when AssignedDevicesOnly.
+	// others, none but with AggregatorFirstClaim.
 	if info.ManagedBy != "" && ((isKnown && known.ManagedBy != info.ManagedBy) ||
-		(!isKnown && s.cfg.AssignedDevicesOnly)) {
+		(!isKnown && !s.firstClaim())) {
 		return "", httpError(http.StatusForbidden, "device %s is not managed by the client", lfdi)
 	}
 	if isKnown {

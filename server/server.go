@@ -97,12 +97,29 @@ type Config struct {
 	// EndDeviceList. The server creates its resources, without a
 	// Registration until Admin.Register.
 	InBandRegistration bool
-	// AssignedDevicesOnly lets an aggregator register (post the EndDevice
-	// of) only the devices the operator assigned it with
-	// DeviceSpec.ManagedBy. By default an aggregator also registers devices
-	// the server was not given, which it then manages, as aggregators of
-	// CSIP-AUS do for their sites; it never registers a device the
-	// operator gave the server without assigning it to that aggregator.
+	// AggregatorFirstClaim lets an aggregator register (post the EndDevice
+	// of) a device the server was not given (Admin.ProvisionDevice), which
+	// it then manages: the first aggregator to claim an LFDI gets it, as
+	// aggregators of CSIP-AUS enrol the devices of their sites. By default
+	// an aggregator registers only the devices the operator assigned it
+	// (DeviceSpec.ManagedBy), and never, with or without this option, a
+	// device the operator gave the server without assigning it to that
+	// aggregator. Since v0.17.0; before, first claim was the default.
+	//
+	// WARNING: with AggregatorFirstClaim, an aggregator takes any LFDI the
+	// operator has not provisioned yet: it registers, and from then on
+	// acts for, a device it does not manage, which neither the device nor
+	// another aggregator can then take back, up to MaxManagedDevices of
+	// them. Enable it only for aggregators that every party trusts to
+	// claim only the devices of their own sites, and provision the devices
+	// of other parties before they connect.
+	AggregatorFirstClaim bool
+	// AssignedDevicesOnly lets an aggregator register only the devices the
+	// operator assigned it (DeviceSpec.ManagedBy), which is the default
+	// since v0.17.0: set, it overrides AggregatorFirstClaim.
+	//
+	// Deprecated: aggregators register only the devices assigned to them
+	// unless AggregatorFirstClaim.
 	AssignedDevicesOnly bool
 	// ClientLists names, by WADL resource ID, lists of every client that
 	// clients may post to, besides MirrorUsagePointList and ResponseList.
@@ -203,8 +220,8 @@ type Config struct {
 	// raise it for an aggregator whose devices need more.
 	MaxDeviceResources int
 	// MaxManagedDevices caps the devices one aggregator registers that the
-	// server was not given (Admin.ProvisionDevice), which it may unless
-	// AssignedDevicesOnly: a registration beyond it is refused with 403,
+	// server was not given (Admin.ProvisionDevice), which it may with
+	// AggregatorFirstClaim: a registration beyond it is refused with 403,
 	// as a request beyond MaxDeviceResources is, and counted
 	// (Stats.RefusedResources). The devices the operator assigned the
 	// aggregator (DeviceSpec.ManagedBy) do not count. 1000 when zero; no

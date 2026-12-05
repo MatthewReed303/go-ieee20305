@@ -286,7 +286,8 @@ func (s *Server) AbandonedCallbacks() int // after Close: the server's goroutine
 | `Profile`, `DefaultEdition` | The documents served (`StandardProfile`, `csipserver.Profile`) and the default edition of devices |
 | `PeerCertificates` | How a request's client certificates are found (`tlsccm.PeerCertificates` behind the CCM_8 listener) |
 | `InBandRegistration` | Unknown devices may post their EndDevice |
-| `AssignedDevicesOnly` | Aggregators register only the devices assigned to them (`DeviceSpec.ManagedBy`), not devices the server was not given |
+| `AggregatorFirstClaim` | Aggregators also register devices the server was not given, the first to post an LFDI taking it (CSIP-AUS enrolment); off by default, when aggregators register only the devices assigned to them (`DeviceSpec.ManagedBy`). Read the warning in [SECURITY.md](SECURITY.md#device-identity) first |
+| `AssignedDevicesOnly` | Deprecated: the default since v0.17.0; set, it overrides `AggregatorFirstClaim` |
 | `PollRate`, `DefaultLimit`, `MaxLimit`, `MaxRequestBytes` | What the server tells and takes |
 | `EnableDiscouraged`, `Disable`, `ClientLists` | Methods beyond, or short of, the WADL's conformance |
 | `NotificationClient`, `NotificationURIAllowed` or `NotificationURIAllowedContext`, `NotificationWorkers`, `NotificationRetry`, `NotificationCancelAfter` | Subscriptions: the client of the notifier (`NewNotificationClient`), the guard of the URIs devices choose (`DefaultNotificationURIAllowed`; with a context that `Close` ends), and delivery |

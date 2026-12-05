@@ -67,10 +67,22 @@ bearer tokens. The server authorizes every request by the LFDI of the
 client certificate: a device reads what is shared with it and its own
 resources, and changes only its own; an aggregator acts only for the devices
 it was given (`DeviceSpec.ManagedBy`) and those it registers itself. By
-default an aggregator may register a device the server was not given (as
-CSIP-AUS aggregators do for their sites), never one the operator gave the
-server without assigning it to that aggregator; `Config.AssignedDevicesOnly`
-lets aggregators register only the devices assigned to them. An aggregator
+default an aggregator registers only the devices assigned to it, never one
+the operator gave the server without assigning it to that aggregator.
+`Config.AggregatorFirstClaim` (off by default since v0.17.0) also lets it
+register a device the server was not given, as CSIP-AUS aggregators enrol
+the devices of their sites: the first aggregator to post an LFDI takes it.
+
+> **Warning.** With `AggregatorFirstClaim`, an aggregator can register any
+> LFDI the operator has not provisioned yet, and from then on acts for that
+> device: it reads and writes the device's resources, and neither the device
+> nor another aggregator can take it back. A device that connects later
+> finds its EndDevice in the hands of that aggregator. Enable it only when
+> every aggregator is trusted to claim only the devices of its own sites,
+> and provision the devices of other parties (`Admin.ProvisionDevice`)
+> before they connect.
+
+With `AggregatorFirstClaim`, an aggregator
 registers at most `Config.MaxManagedDevices` (1000) devices the server was
 not given, and it and all the devices it manages own at most
 `Config.MaxDeviceResources` together. The server records in its store
@@ -142,9 +154,10 @@ What each one is told of the peer, and how it was established:
   configuration: every certificate the client CAs issue is a device of
   its own, with a share of the notification workers of its own. Trust
   only CAs whose certificates the operator controls.
-- **Assign devices to aggregators** (`DeviceSpec.ManagedBy`) and set
-  `Config.AssignedDevicesOnly` unless aggregators must register devices
-  the operator did not give the server.
+- **Assign devices to aggregators** (`DeviceSpec.ManagedBy`), and leave
+  `Config.AggregatorFirstClaim` off unless aggregators must enrol devices
+  the operator did not give the server (see the warning under
+  Device identity).
 - **Request limits.** `Config.MaxRequestBytes` bounds a request body,
   `MaxLimit` a page of a list, `MaxListItems` the lists devices post to
   (LogEvents, Responses, MirrorUsagePoints, MeterReadings, ReadingSets,
