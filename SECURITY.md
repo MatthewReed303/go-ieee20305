@@ -78,8 +78,8 @@ which aggregator manages each device (nodes at `/_device/<LFDI>`, without
 a value, which no client reads), so that these bounds and the share of
 the notification workers hold after a restart with a persistent store. A
 device whose EndDevice it finds without a record, as in a store of v0.10.0
-or before, creates no resources, and such devices share one share of the
-notification workers, until the operator provisions it
+or before, creates no resources and is sent no notifications (counted in
+`Stats.WithheldNotifications`) until the operator provisions it
 (`Admin.ProvisionDevice`) or it posts its EndDevice itself.
 
 ### Registration and the PIN

@@ -217,9 +217,10 @@ type Config struct {
 	// any Node. After a restart, a device the aggregator registered is
 	// still its own, and counts against both caps. A device whose
 	// EndDevice the server finds without a record, as in a store of
-	// v0.10.0 and before, creates no resources until the operator
+	// v0.10.0 and before, creates no resources and is sent no
+	// notifications (Stats.WithheldNotifications) until the operator
 	// provisions it (Admin.ProvisionDevice) or it posts its EndDevice
-	// itself; such devices share one share of the notification workers.
+	// itself.
 	MaxManagedDevices int
 	// EventRetention is how long after its end the server keeps an event in
 	// its scheduler (not in its store): 24 hours when zero.
@@ -356,6 +357,12 @@ type Stats struct {
 	// to be tried again after a timeout once the server closed. Since
 	// v0.17.0.
 	DiscardedStatusWrites uint64
+	// WithheldNotifications counts the notifications the server did not
+	// send because the owner of the subscription is a device it has no
+	// record of (see MaxManagedDevices): until the device posts its
+	// EndDevice or the operator provisions it. A cancellation withheld so
+	// deletes its subscription. Since v0.17.0.
+	WithheldNotifications uint64
 	// DiscardedNotifications counts the subscriptions whose notification
 	// Close cut short: one that was to be sent when its drain ended, or
 	// whose delivery was in progress then. Since v0.17.0.
@@ -367,7 +374,8 @@ func (s *Server) Stats() Stats {
 	return Stats{RefusedResources: s.refused.Load(), TrimmedResources: s.trimmed.Load(),
 		RefusedNotificationURIs: s.uriRefused.Load(), NotificationSlotTimeouts: s.notifier.slotTimeouts.Load(),
 		DroppedEventTransitions: s.events.dropped.Load(), EventStatusWriteTimeouts: s.events.timeouts.Load(),
-		DiscardedStatusWrites: s.events.discarded.Load(), DiscardedNotifications: s.notifier.discarded.Load()}
+		DiscardedStatusWrites: s.events.discarded.Load(), DiscardedNotifications: s.notifier.discarded.Load(),
+		WithheldNotifications: s.notifier.withheld.Load()}
 }
 
 // deviceInfo is what the server knows of a device by its LFDI.
@@ -381,8 +389,9 @@ type deviceInfo struct {
 	Provisioned bool
 	// Unrecorded is a device whose EndDevice the server found in its store
 	// without a record of whether an aggregator manages it (recordOf), as
-	// a store of v0.10.0 and before has: it creates no resources until the
-	// operator provisions it, or it posts its EndDevice itself.
+	// a store of v0.10.0 and before has: it creates no resources and is
+	// sent no notifications until the operator provisions it, or it posts
+	// its EndDevice itself.
 	Unrecorded bool
 }
 

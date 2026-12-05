@@ -230,9 +230,17 @@ func (s *Server) budgetOf(owner string) string {
 	return owner
 }
 
+// unrecorded reports whether owner is a device the server has no record
+// of (deviceInfo.Unrecorded): it is sent no notifications.
+func (s *Server) unrecorded(owner string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.devices[owner].Unrecorded
+}
+
 // unrecordedBudget is the budget of the devices that are Unrecorded
-// (budgetOf): one for all of them, with room for no resource (room) and
-// one share of the notification workers. No LFDI is spelled so.
+// (budgetOf): one for all of them, with room for no resource (room). No
+// LFDI is spelled so.
 const unrecordedBudget = "unrecorded"
 
 // The server keeps a record of each device whose EndDevice it creates, in

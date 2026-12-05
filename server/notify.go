@@ -105,9 +105,10 @@ type notifier struct {
 	s      *Server
 	client *http.Client
 	// idle has a token when a worker ends (finish); discarded counts the
-	// notifications close cut short.
-	idle      chan struct{}
-	discarded atomic.Uint64
+	// notifications close cut short, withheld those not sent to a device
+	// with no record.
+	idle                chan struct{}
+	discarded, withheld atomic.Uint64
 	// sem has a slot for each notification attempt in progress, at most
 	// NotificationWorkers; an owner holds at most share of them at once.
 	sem      chan struct{}
@@ -491,7 +492,20 @@ func (n *notifier) work(sub *subscription, t *track.Goroutine) {
 			return
 		}
 		sub.dirty = false
+		owner := sub.owner
 		n.mu.Unlock()
+		if n.s.unrecorded(owner) {
+			// No notification to a device the server has no record of,
+			// until it posts its EndDevice or the operator provisions it.
+			n.withheld.Add(1)
+			if status == NotificationDefault {
+				continue
+			}
+			t.Enter()
+			n.cancel(sub)
+			returned = true
+			return
+		}
 		t.Enter()
 		start = time.Now()
 		err := n.deliver(sub, status)

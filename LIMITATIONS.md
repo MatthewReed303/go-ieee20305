@@ -56,8 +56,8 @@ and verification in [INTEROPERABILITY.md](INTEROPERABILITY.md).
   in its store a record of whether an aggregator manages each device it
   creates an EndDevice for, so both bounds hold across restarts with a
   persistent store. A device found in the store without a record (stored
-  by v0.10.0 or before) creates no resources until the operator provisions
-  it or it posts its EndDevice itself.
+  by v0.10.0 or before) creates no resources and is sent no notifications
+  until the operator provisions it or it posts its EndDevice itself.
 - The delivery of notifications is reported in aggregate
   (`server.NotificationMetrics`, by resource), not as a fact per
   notification.
