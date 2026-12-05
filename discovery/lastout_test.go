@@ -161,6 +161,7 @@ func TestBrowseWithAHeldTransport(t *testing.T) {
 		}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			noAbandonedBrowsing(t)
 			synctest.Test(t, func(t *testing.T) {
 				before := leakcheck.Take()
 				open := make(chan struct{})

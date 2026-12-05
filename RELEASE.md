@@ -70,6 +70,9 @@ Each fails on v0.17.0.
 | C10 | `TestARetryPolicyThatFailsIsLogged` (panic, goexit) | the panic reaches the caller; `runtime.Goexit` ends the caller's goroutine |
 | C10 | `TestMetricsThatEndTheirGoroutineAreReported` | "test executed panic(nil) or runtime.Goexit": the `Metrics` ends the caller's goroutine |
 
+- discovery: `TestBrowseLoggerThatBlocksHoldsNoBrowsing` and `TestBrowseWithAHeldTransport` first wait for the browsers of earlier tests to leave their transport and Logger. `BrowseAbandonedCallbacks` counts every `Browse`, and in a shuffled run one of an earlier test could return during theirs.
+- e2e: `TestObservability` waits for the client's `Metrics`, which may come after its calls returned.
+
 ---
 
 ## v0.17.0
