@@ -177,7 +177,7 @@ func (l *Lane) next() (func(), bool) {
 }
 
 func (l *Lane) run(w Worker, exited bool) {
-	returned := false
+	returned, closed := false, false
 	defer func() {
 		if !returned {
 			// A call ended the goroutine: the lane goes on on another,
@@ -185,6 +185,10 @@ func (l *Lane) run(w Worker, exited bool) {
 			l.start(!exited)
 		}
 		w.End()
+		// done is closed once the goroutine has ended (Worker.End).
+		if closed {
+			l.end()
+		}
 	}()
 	if exited && l.o.OnGoexit != nil {
 		l.call(w, l.o.OnGoexit)
@@ -195,11 +199,8 @@ func (l *Lane) run(w Worker, exited bool) {
 		if !ok {
 			returned = true
 			l.mu.Lock()
-			closed := l.closed
+			closed = l.closed
 			l.mu.Unlock()
-			if closed {
-				l.end()
-			}
 			return
 		}
 		l.call(w, f)

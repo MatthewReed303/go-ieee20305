@@ -53,6 +53,10 @@ Consumers in the organisation (the org go.mod search finds ieee20305ctl and ieee
 
 - client: `Client.DroppedObservations`, `Client.AbandonedCallbacks`, `Client.AbandonedTotal`.
 
+### Fixed
+
+- The goroutines that run application code (observation goroutines, handler and notification workers) were reported ended before their worker's `End` had run. Whoever waited for the end could still see the goroutine counted as live; seen as a failure of `TestOrderDropAndClose` in about 1 of 2000 runs, on v0.17.0 too. The end is now reported once `End` has run, and `TestOrderDropAndClose` is the regression test (0 of 2000 runs).
+
 ### Documentation
 
 - ARCHITECTURE.md ("Application code": the client's `HTTPClient`, `Metrics` and `Logger`, `RetryPolicy`; the agent's poll loop), TESTING.md (the `client.Client` rows), API.md, OBSERVABILITY.md (Counters; Callbacks, where the `agent.Metrics` row now says that `OnResponse` runs on the observation goroutine, as it does since v0.17.0, and the `Logger` row names the browser).
