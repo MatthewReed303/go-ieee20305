@@ -18,6 +18,7 @@ import (
 
 	ieee20305 "github.com/otfabric/go-ieee20305"
 	"github.com/otfabric/go-ieee20305/internal/callback"
+	"github.com/otfabric/go-ieee20305/internal/clocks"
 	"github.com/otfabric/go-ieee20305/internal/track"
 	"github.com/otfabric/go-ieee20305/schedule"
 )
@@ -162,7 +163,16 @@ type Config struct {
 	// have failed for this long: 24 hours when zero.
 	NotificationCancelAfter time.Duration
 	// EventClock is the clock of the lifecycle of events (when they become
-	// active): Clock, with timers of the operating system, when nil.
+	// active): Clock when nil.
+	//
+	// The server reads Clock, or EventClock's Now, on the goroutines of
+	// requests and of status writes, never on the timer of its events,
+	// which serves every device: between two readings it keeps the time of
+	// the events by the operating system's clock, corrected by the last
+	// reading, with timers of the operating system. EventClock's AfterFunc
+	// is not called. Before v0.17.0 the timer of the events read the
+	// clock, and called EventClock's AfterFunc, and every event of every
+	// device stayed in its state while a reading blocked.
 	EventClock schedule.Clock
 	// OnResponse, when set, is called with each new Response a client
 	// posts, and its href: once the server stored it, before it answers
@@ -254,10 +264,16 @@ type Config struct {
 // client certificates (security.ServerTLSConfig). It is safe for concurrent
 // use.
 type Server struct {
-	cfg       Config
-	profile   *Profile
-	store     Store
-	clock     func() time.Time
+	cfg     Config
+	profile *Profile
+	store   Store
+	clock   func() time.Time
+	// eventTime is the clock of the scheduler of the events: the
+	// operating system's, corrected by the last reading of Clock (or of
+	// EventClock), which the goroutines of requests and status writes
+	// take. Neither the scheduler's timer nor any other goroutine shared
+	// by the devices reads the clock of the application.
+	eventTime clocks.Offset
 	log       ieee20305.Logger
 	resources map[string]ieee20305.ResourceSpec
 	hooks     map[string]Hooks
@@ -380,6 +396,12 @@ func New(cfg Config) (*Server, error) {
 	}
 	if s.clock == nil {
 		s.clock = time.Now
+	} else if cfg.EventClock == nil {
+		s.clock = func() time.Time {
+			t := cfg.Clock()
+			s.eventTime.Set(t)
+			return t
+		}
 	}
 	s.log = callback.Guard(ieee20305.ComponentLogger(cfg.Logger, "server"))
 	s.metrics = cfg.Metrics

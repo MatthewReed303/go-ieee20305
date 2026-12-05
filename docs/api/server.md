@@ -432,7 +432,16 @@ type Config struct {
 	// have failed for this long: 24 hours when zero.
 	NotificationCancelAfter time.Duration
 	// EventClock is the clock of the lifecycle of events (when they become
-	// active): Clock, with timers of the operating system, when nil.
+	// active): Clock when nil.
+	//
+	// The server reads Clock, or EventClock's Now, on the goroutines of
+	// requests and of status writes, never on the timer of its events,
+	// which serves every device: between two readings it keeps the time of
+	// the events by the operating system's clock, corrected by the last
+	// reading, with timers of the operating system. EventClock's AfterFunc
+	// is not called. Before v0.17.0 the timer of the events read the
+	// clock, and called EventClock's AfterFunc, and every event of every
+	// device stayed in its state while a reading blocked.
 	EventClock schedule.Clock
 	// OnResponse, when set, is called with each new Response a client
 	// posts, and its href: once the server stored it, before it answers
@@ -999,6 +1008,12 @@ func (r Role) String() string
 
 ```go
 type Server struct {
+
+	// eventTime is the clock of the scheduler of the events: the
+	// operating system's, corrected by the last reading of Clock (or of
+	// EventClock), which the goroutines of requests and status writes
+	// take. Neither the scheduler's timer nor any other goroutine shared
+	// by the devices reads the clock of the application.
 
 	// per list or parent: the last id allocated
 	// the keys of counters

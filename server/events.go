@@ -102,21 +102,7 @@ var statusWriteWait = 30 * time.Second
 // eventLogQueue bounds the records of the writers that wait for the Logger.
 const eventLogQueue = 64
 
-// clockFunc is the schedule.Clock of a server: its Clock for the time, and
-// timers of the operating system for the delays.
-type clockFunc func() time.Time
-
-func (c clockFunc) Now() time.Time { return c() }
-
-func (clockFunc) AfterFunc(d time.Duration, f func()) schedule.Stopper {
-	return time.AfterFunc(d, f)
-}
-
 func newEvents(s *Server) *events {
-	clock := s.cfg.EventClock
-	if clock == nil {
-		clock = clockFunc(func() time.Time { return s.clock() })
-	}
 	e := &events{s: s, pending: map[string]schedule.Transition{}, wake: make(chan struct{}, 1), stopObserve: make(chan struct{}),
 		writing: map[string]bool{}, slots: make(chan struct{}, statusWriters), done: make(chan struct{})}
 	e.logs = lane.New(lane.Options{Size: eventLogQueue, Start: func() lane.Worker { return s.goroutines.Start() }, OnGoexit: func() {
@@ -127,7 +113,8 @@ func newEvents(s *Server) *events {
 	// supersedes none: they are resolved without comparing them, and each
 	// transition is written. drain reads every transition at once: the
 	// scheduler's own queue stays short.
-	e.sched = schedule.New(schedule.Options{Clock: clock, NoConflicts: true, MaxEvents: -1})
+	e.readClock()
+	e.sched = schedule.New(schedule.Options{Clock: &s.eventTime, NoConflicts: true, MaxEvents: -1})
 	ch, _ := e.sched.Subscribe()
 	dt := s.goroutines.Start()
 	go e.drain(dt, ch)
@@ -443,8 +430,20 @@ func eventStatus(v any) *ieee20305.EventStatus {
 	return f.Addr().Interface().(*ieee20305.EventStatus)
 }
 
-// changed is told of a change of the node at href, or of its deletion.
+// readClock reads the clock of the events, on a goroutine of a request or
+// of a status write: the time of the scheduler follows it (eventTime).
+func (e *events) readClock() {
+	if ec := e.s.cfg.EventClock; ec != nil {
+		e.s.eventTime.Set(ec.Now())
+		return
+	}
+	e.s.clock()
+}
+
+// changed is told of a change of the node at href, or of its deletion, on
+// the goroutine of the change.
 func (e *events) changed(href string, node *Node, deleted bool) {
+	e.readClock()
 	if deleted {
 		var gone []string
 		for _, ev := range e.sched.Events() {
