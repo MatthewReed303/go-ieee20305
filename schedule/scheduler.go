@@ -4,6 +4,7 @@ package schedule
 
 import (
 	"cmp"
+	"context"
 	"hash/fnv"
 	"math"
 	"math/rand/v2"
@@ -203,7 +204,9 @@ type Stats struct {
 	Refused uint64
 	// Coalesced counts the transitions a full subscriber queue left out
 	// because a later transition of the same event followed them, and
-	// Dropped those it left out to make room otherwise (the oldest).
+	// Dropped those it left out to make room otherwise (the oldest), and
+	// those Close discarded: queued for a subscriber, or taken for it and
+	// not delivered. Before v0.17.0 Close did not count them.
 	Coalesced, Dropped uint64
 }
 
@@ -1110,6 +1113,7 @@ func (s *Scheduler) subscribe() (*subscriber, func()) {
 		wake:   make(chan struct{}, 1),
 		done:   make(chan struct{}),
 		exited: make(chan struct{}),
+		idle:   make(chan struct{}, 1),
 		size:   s.queueSize,
 	}
 	if s.closed {
@@ -1146,33 +1150,71 @@ func (s *Scheduler) Stats() Stats {
 	return s.stats
 }
 
+// Drain stops the scheduling, as Close does: afterwards Upsert, Cancel and
+// Remove do nothing, the timer is stopped, and no transition is added. It
+// keeps the subscriptions, and waits until each subscriber has taken the
+// transitions queued for it, or until ctx ends, whose error it returns.
+// Close then ends the subscriptions, and counts what they had not taken
+// (Stats.Dropped). Drain calls no code of the application, and may be
+// called more than once, and from several goroutines at once. Since
+// v0.17.0.
+func (s *Scheduler) Drain(ctx context.Context) error {
+	s.mu.Lock()
+	t := s.halt()
+	subs := make([]*subscriber, 0, len(s.subs))
+	for sub := range s.subs {
+		subs = append(subs, sub)
+	}
+	s.mu.Unlock()
+	stopTimer(t)
+	for _, sub := range subs {
+		if err := sub.drain(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Close stops the Scheduler: it ends every subscription, dropping the
-// transitions not yet read, and waits for their goroutines to finish.
-// Afterwards Upsert, Cancel and Remove do nothing. Close may be called more
-// than once, and from several goroutines at once.
+// transitions not yet read, which it counts (Stats.Dropped), and waits for
+// their goroutines to finish. Afterwards Upsert, Cancel and Remove do
+// nothing. Drain first lets the subscribers take what is queued. Close may
+// be called more than once, and from several goroutines at once.
 func (s *Scheduler) Close() {
 	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		s.wg.Wait()
-		return
-	}
-	s.closed = true
-	t := s.timer
-	s.timer, s.timerAt, s.arming, s.stopping = nil, time.Time{}, nil, nil
+	t := s.halt()
 	subs := s.subs
 	s.subs = nil
 	s.mu.Unlock()
-	// A timer of the operating system is stopped; Close calls no code of
-	// the application, so the Stop of another Clock is not called: its
-	// call finds the Scheduler closed and does nothing.
+	stopTimer(t)
+	var lost uint64
+	for sub := range subs {
+		lost += sub.stop()
+	}
+	if lost > 0 {
+		s.mu.Lock()
+		s.stats.Dropped += lost
+		s.mu.Unlock()
+	}
+	s.wg.Wait()
+}
+
+// halt stops the scheduling, and returns the timer to stop, the first
+// time. The caller holds s.mu.
+func (s *Scheduler) halt() Stopper {
+	s.closed = true
+	t := s.timer
+	s.timer, s.timerAt, s.arming, s.stopping = nil, time.Time{}, nil, nil
+	return t
+}
+
+// stopTimer stops a timer of the operating system. Close and Drain call no
+// code of the application, so the Stop of another Clock is not called: its
+// call finds the Scheduler closed and does nothing.
+func stopTimer(t Stopper) {
 	if tm, ok := t.(*time.Timer); ok {
 		tm.Stop()
 	}
-	for sub := range subs {
-		sub.stop()
-	}
-	s.wg.Wait()
 }
 
 // subscriber delivers transitions to one channel from a queue of at most
@@ -1192,6 +1234,8 @@ type subscriber struct {
 	done   chan struct{}
 	once   sync.Once
 	exited chan struct{}
+	// idle has a token when run has delivered a transition (drain).
+	idle chan struct{}
 }
 
 // push queues ts, making room as Options.QueueSize says, and counts in st
@@ -1261,14 +1305,53 @@ func (sub *subscriber) run() {
 			sub.sending = false
 			sub.sent++
 			sub.mu.Unlock()
+			select {
+			case sub.idle <- struct{}{}:
+			default:
+			}
 		case <-sub.done:
 			return
 		}
 	}
 }
 
-// stop ends the subscription and waits for its goroutine.
-func (sub *subscriber) stop() {
-	sub.once.Do(func() { close(sub.done) })
+// stop ends the subscription and waits for its goroutine. The first call
+// returns the transitions the subscriber had not taken, which it drops.
+func (sub *subscriber) stop() (lost uint64) {
+	first := false
+	sub.once.Do(func() {
+		first = true
+		close(sub.done)
+	})
 	<-sub.exited
+	if !first {
+		return 0
+	}
+	sub.mu.Lock()
+	defer sub.mu.Unlock()
+	lost = uint64(len(sub.queue))
+	if sub.sending {
+		lost++
+	}
+	return lost
+}
+
+// drain waits until the subscriber has taken every transition queued for
+// it, its subscription ended, or ctx ended.
+func (sub *subscriber) drain(ctx context.Context) error {
+	for {
+		sub.mu.Lock()
+		idle := len(sub.queue) == 0 && !sub.sending
+		sub.mu.Unlock()
+		if idle {
+			return nil
+		}
+		select {
+		case <-sub.idle:
+		case <-sub.exited:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }
