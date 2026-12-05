@@ -5,6 +5,7 @@ package leakcheck
 import (
 	"bytes"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -238,5 +239,55 @@ func TestRuntimeCleanupsAreNotLeaks(t *testing.T) {
 		"created by pkg.TestG in goroutine 7\n\t/x/f_test.go:20 +0x40"
 	if ignored(Goroutine{ID: 60, State: "chan receive", Stack: own}) {
 		t.Error("a goroutine a test started is ignored")
+	}
+}
+
+// A goroutine of the runtime that runs cleanups is ignored also when the
+// dump does not name its creator, in any state: as CI dumped one, runnable
+// in runtime.runCleanups, and one that runs a cleanup.
+func TestRuntimeCleanupsWithoutTheirCreator(t *testing.T) {
+	for name, stack := range map[string]string{
+		"runnable": "goroutine 7 [runnable]:\n" +
+			"runtime.runCleanups()\n\t/go/src/runtime/mcleanup.go:745 +0x158\n",
+		"running a cleanup": "goroutine 227 [runnable]:\n" +
+			"sync.(*Map).Delete(0x0?, {0x0?, 0x0?})\n\t/go/src/sync/map.go:77 +0x38\n" +
+			"crypto/internal/fips140cache.(*Cache[...]).evict(...)\n\t/go/src/crypto/internal/fips140cache/cache.go:51\n" +
+			"runtime.runCleanups()\n\t/go/src/runtime/mcleanup.go:745 +0x158\n",
+		"finalizer": "goroutine 5 [chan receive]:\n" +
+			"runtime.runFinalizers()\n\t/go/src/runtime/mfinal.go:210 +0x158\n",
+	} {
+		if !ignored(Goroutine{ID: 7, State: "runnable", Stack: stack}) {
+			t.Errorf("%s: a goroutine of the runtime that runs cleanups is reported", name)
+		}
+	}
+}
+
+// A cleanup that the runtime runs while a test checks for leaks, and that
+// is still running, is not reported.
+func TestARunningCleanupIsNotALeak(t *testing.T) {
+	base := Take()
+	running, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	func() { // obj is unreachable once this returns
+		obj := new([64]byte)
+		runtime.AddCleanup(obj, func(running chan struct{}) {
+			close(running)
+			<-release
+		}, running)
+	}()
+	deadline := time.Now().Add(Wait)
+	for ran := false; !ran; {
+		runtime.GC()
+		select {
+		case <-running:
+			ran = true
+		case <-time.After(10 * time.Millisecond):
+			if time.Now().After(deadline) {
+				t.Fatal("the cleanup did not run")
+			}
+		}
+	}
+	if leaked := base.Leaked(0); len(leaked) != 0 {
+		t.Errorf("%s", Report(leaked))
 	}
 }

@@ -56,6 +56,11 @@ func TestSourceOf(t *testing.T) {
 func TestListenerShareOfASource(t *testing.T) {
 	c := newTestCerts(t)
 	log := &lineLog{}
+	released := make(chan struct{}, 64)
+	testHookReleased = func() { released <- struct{}{} }
+	// Reset once the listener is closed: Cleanup runs its functions last
+	// first.
+	t.Cleanup(func() { testHookReleased = nil })
 	l, sl, addr, accepted := listenSources(t, c, Options{Logger: log, HandshakeTimeout: time.Minute, MaxPendingPerSource: 4})
 
 	// IPv4: 192.0.2.1 takes its 4, and is refused the fifth; 192.0.2.2,
@@ -90,6 +95,12 @@ func TestListenerShareOfASource(t *testing.T) {
 	}
 	if n := refusedOf(l); n != 0 {
 		t.Errorf("refused %d at the bound", n)
+	}
+	// The two connections refused and the two devices have released their
+	// places; a device's goroutine releases its place once Accept has it.
+	// The silent connections hold theirs.
+	for range 4 {
+		receive(t, released, "released place")
 	}
 	if got, want := sourcesOf(l), map[string]int{"192.0.2.1/32": 4, "2001:db8::/64": 4}; !maps.Equal(got, want) {
 		t.Errorf("places of the sources %v, want %v", got, want)

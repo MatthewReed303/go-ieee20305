@@ -87,9 +87,12 @@ func (s Snapshot) newer() []Goroutine {
 // those the runtime starts to run cleanups and finalizers
 // (runtime.AddCleanup, as package unique and crypto use, and
 // runtime.SetFinalizer): the dump lists them while they run one, and
-// their number is the runtime's.
+// their number is the runtime's. A dump need not name their creator
+// ("created by runtime..."), so their entry function is matched too, in
+// any state, whether they wait for a cleanup or run one.
 func ignored(g Goroutine) bool {
-	for _, frame := range []string{"os/signal.loop", "testing.runFuzzing", "internal/fuzz.", "created by runtime."} {
+	for _, frame := range []string{"os/signal.loop", "testing.runFuzzing", "internal/fuzz.", "created by runtime.",
+		"runtime.runCleanups(", "runtime.runfinq(", "runtime.runFinalizers("} {
 		if strings.Contains(g.Stack, "\n"+frame) {
 			return true
 		}
