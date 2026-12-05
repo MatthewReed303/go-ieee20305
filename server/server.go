@@ -515,6 +515,9 @@ func (s *Server) bootstrap(ctx context.Context) error {
 	if err := s.loadDevices(ctx); err != nil {
 		return err
 	}
+	if err := s.events.load(ctx); err != nil {
+		return err
+	}
 	return s.notifier.loadSubscriptions(ctx)
 }
 

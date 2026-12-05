@@ -556,6 +556,43 @@ func (e *events) changed(href string, node *Node, deleted bool) {
 	e.prune()
 }
 
+// load schedules the events of the store, after a restart: their status
+// follows from the time, as if the server had run all along. The events
+// that ended longer than EventRetention ago are left out. Before v0.17.0 a
+// server scheduled none of them until it was told of a change of each, and
+// their status stayed as the last server left it.
+func (e *events) load(ctx context.Context) error {
+	hrefs, err := e.s.store.Hrefs(ctx)
+	if err != nil {
+		return err
+	}
+	e.readClock()
+	now := e.s.eventTime.Now()
+	var evs []schedule.Event
+	for _, h := range hrefs {
+		node, err := e.s.store.Get(ctx, h)
+		if err != nil || eventStatus(node.Value) == nil {
+			continue
+		}
+		ev, err := schedule.FromEvent(node.Value, 0, node.Parent)
+		if err != nil || ev.End().Add(e.retention()).Before(now) {
+			continue
+		}
+		ev.MRID = h
+		evs = append(evs, ev)
+	}
+	e.sched.UpsertAll(evs)
+	return nil
+}
+
+// retention is Config.EventRetention: 24 hours when not positive.
+func (e *events) retention() time.Duration {
+	if r := e.s.cfg.EventRetention; r > 0 {
+		return r
+	}
+	return 24 * time.Hour
+}
+
 // prune forgets, at most once a minute, the events that ended longer than
 // EventRetention ago: their status no longer changes, and the scheduler of
 // a long-running server would otherwise grow without end.
@@ -568,10 +605,7 @@ func (e *events) prune() {
 	}
 	e.lastPrune = now
 	e.mu.Unlock()
-	retention := e.s.cfg.EventRetention
-	if retention <= 0 {
-		retention = 24 * time.Hour
-	}
+	retention := e.retention()
 	var ended []string
 	for _, ev := range e.sched.Events() {
 		if ev.End().Add(retention).Before(now) {
