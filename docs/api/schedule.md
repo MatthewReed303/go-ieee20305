@@ -119,9 +119,7 @@ type Clock interface {
 	Now() time.Time
 	// AfterFunc calls f in its own goroutine once d has elapsed, unless
 	// the returned Stopper is stopped first. The Scheduler only asks for
-	// d > 0 and calls AfterFunc and Stop with its own lock held, so a
-	// clock must not call f from within them; a test clock may call f
-	// from the goroutine that advances it.
+	// d > 0. A test clock may call f from the goroutine that advances it.
 	AfterFunc(d time.Duration, f func()) Stopper
 }
 ```
@@ -239,6 +237,18 @@ type Scheduler struct {
 
 	// 0: none
 	// 0: none
+
+	// reads numbers the reads of the Clock: each method reads Now before
+	// it takes mu (see now).
+
+	// timer is the Stopper of the timer set for timerAt, once AfterFunc
+	// returned it; timerAt is zero when no timer is set or being set.
+
+	// last is the latest time a method applied, and lastRead the number
+	// of the read of the Clock that gave it.
+
+	// arming is the timer that unlock sets (AfterFunc), and stopping the
+	// timers it stops, outside mu.
 
 	// evaluations counts the calls of evaluate, and checks the windows it
 	// compared an event with: the cost the tests bound. scanAll makes

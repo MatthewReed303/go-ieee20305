@@ -107,7 +107,10 @@ What a limit leaves out is counted where it happens, and read on demand:
 | Call | Counts |
 |---|---|
 | `Agent.EventStats(fs)` | `Refused`: the events of the polls the agent left out beyond `Config.MaxEvents`. `Coalesced`, `Dropped`: the transitions a handler did not get because it had fallen behind |
+| `Agent.DroppedObservations()` | the log records and `Metrics.OnPoll` calls dropped because 64 already waited for the agent's observation goroutine |
 | `Scheduler.Stats()` | the same, for one `schedule.Scheduler` |
+| `NotificationHandler.BusyAnswers()` | the notifications answered 503 at once because another of their subscription was being handled |
+| `Advertisement.WriteErrors()`, `Advertisement.DroppedLogRecords()` | the packets the transport did not write (logged one record at a time, with the count so far); the log records dropped because 16 already waited for the `Logger` |
 | `Server.Stats()` | `RefusedResources`: the resources clients were refused beyond `Config.MaxDeviceResources`. `TrimmedResources`: the items of lists clients post to that the server deleted to keep `Config.MaxListItems`. `RefusedNotificationURIs`: the notificationURIs `Config.NotificationURIAllowed` refused, at a POST or PUT and before deliveries. `NotificationSlotTimeouts`: the attempts to deliver a notification that found no slot within 30 s, of their owner's share or of `Config.NotificationWorkers` |
 
 ### A Prometheus adapter, in your code
@@ -159,17 +162,17 @@ each may do:
 
 | Callback | Called on | While it runs | May call `Close` |
 |---|---|---|---|
-| `agent.Config.OnAssignments`, `OnFile`, `OnDefaultDERControl` | the goroutine of `Start` or `Run`, during a poll | the poll waits | yes: `Run` then returns `ErrClosed` |
+| `agent.Config.OnAssignments`, `OnFile`, `OnDefaultDERControl` | the agent's delivery goroutine, one call at a time | the poll waits up to 10 s for its result, then logs at Warn level and polls on; the polls meanwhile leave it the latest value | yes: that `Close` does not wait for it |
 | `agent.Config.OnDERControl` and the other handlers of events | a goroutine of the agent per function set, one transition at a time | the transitions and Responses of that function set wait, within `MaxEvents`; the other function sets and the polls go on | yes: that `Close` does not wait for the handlers |
 | `agent.Config.Readings` | the metering goroutine of `Run` | the next post of readings waits; `Run` returns without waiting for it | yes |
-| `agent.Metrics` | `OnPoll`: the goroutine of `Run`. `OnEvent`, `OnResponse`: the goroutine of the handler | as for the handler | yes, as for the handler |
+| `agent.Metrics` | `OnPoll`: the agent's observation goroutine, after the poll. `OnEvent`, `OnResponse`: the goroutine of the handler | `OnPoll`: nothing waits; calls beyond 64 waiting are dropped and counted (`Agent.DroppedObservations`). The others: as for the handler | yes |
 | `server.Metrics.OnRequest`, `OnResponse` | the goroutine `net/http` serves the request on | the request waits | yes |
 | `server.Config.Authorizer`, `OnAuthorization`, `OnRequestDone`, `OnResponse`, `NotificationURIAllowed` | the goroutine `net/http` serves the request on; for a notification, the goroutine that delivers it | the request, or that subscription, waits | yes: an `Authorizer` that allows after it refuses (`ErrDecisionEnded`) |
-| `client.NotificationConfig.Authorize`, `OnNotification`, the `handle` function | the goroutine `net/http` serves the notification on | the notification waits; while `handle` runs, the next notifications of its subscription wait for their turn within their requests (then 503), and no lock of the handler is held | n/a |
+| `client.NotificationConfig.Authorize`, `OnNotification`, the `handle` function | the goroutine `net/http` serves the notification on | the notification waits; while `handle` runs, another notification of its subscription is answered 503 with `Retry-After` at once (`NotificationBusy`, counted by `BusyAnswers`), and no lock of the handler is held | n/a |
 | `server.NotificationMetrics` | the goroutine that delivers the notifications of the subscription | that subscription waits | yes: that `Close` does not wait for the deliveries |
 | `server.EventMetrics` | a goroutine of the server, after the state is written, in order | the next transitions wait in a queue of 256; beyond it they are dropped and counted (`Stats.DroppedEventTransitions`); the states are written all the same | yes: that `Close` does not wait for it |
 | `client.Metrics`, `client.AttemptMetrics` | the goroutine of the call of the client | the call waits | n/a |
-| `ieee20305.Logger` | any of them; for `tlsccm.NewListener`, a goroutine of the listener's own (see [tlsccm](tlsccm/README.md)) | what logs waits; a `tlsccm` listener waits for nothing: an entry that finds 64 waiting is dropped and counted | no |
+| `ieee20305.Logger` | any of them; for an `agent.Agent`, its observation goroutine; for `discovery.Advertise`, a goroutine of the advertisement's own; for `tlsccm.NewListener`, a goroutine of the listener's own (see [tlsccm](tlsccm/README.md)) | what logs waits; an agent, an advertisement and a `tlsccm` listener wait for nothing: a record that finds 64 (agent, listener) or 16 (advertisement) waiting is dropped and counted (`Agent.DroppedObservations`, `Advertisement.DroppedLogRecords`) | no |
 
 A handler, a `Metrics` method or `Readings` that does not return normally
 is stopped where the library calls it. The library logs that at Error
@@ -185,7 +188,8 @@ transition, state or change, on another. A server's `Authorizer` that
 panics refuses with 500; a fact callback (`OnAuthorization`,
 `OnRequestDone`, `OnResponse`, `OnNotification`) that panics is stopped
 and changes no answer. A `Logger` method that does not
-return normally loses its entry. On a server's notifier goroutines, code
+return normally loses its entry; an agent and an advertisement log that at
+Error level and go on with the next on a new goroutine. On a server's notifier goroutines, code
 of the application that panics or calls `runtime.Goexit` (a hook that
 reads the resource, the `Store`, the `Profile`'s codec,
 `NotificationRetry`, the `NotificationClient` and its `Transport`) ends

@@ -644,9 +644,12 @@ func TestSubscribeAndClose(t *testing.T) {
 	s.Close()
 	for range ch2 {
 	}
-	if c.pending() != 0 {
-		t.Fatalf("%d timers left after Close", c.pending())
+	// Close calls no method of the Clock: the timer of B stays with the
+	// clock, and its call does nothing.
+	if c.pending() != 1 {
+		t.Fatalf("%d timers left after Close, want B's", c.pending())
 	}
+	c.Advance(200 * time.Second)
 	// After Close, nothing changes.
 	s.Upsert(ev("C", 1, 0, 0, 10))
 	s.Cancel("A", false)

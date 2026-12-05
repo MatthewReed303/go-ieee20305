@@ -11,6 +11,7 @@ import (
 	"mime"
 	"net/http"
 	"sync"
+	"sync/atomic"
 
 	ieee20305 "github.com/otfabric/go-ieee20305"
 )
@@ -79,9 +80,9 @@ const (
 	NotificationDuplicate
 	// NotificationRefused: Authorize refused it (403).
 	NotificationRefused
-	// NotificationEnded: Authorize allowed it after the request ended, or
-	// the request ended while it waited for another notification of its
-	// subscription to be handled (503): not passed on.
+	// NotificationEnded: Authorize allowed it after the request ended
+	// (503): not passed on. Before v0.15.0 also a request that ended while
+	// it waited for another notification of its subscription to be handled.
 	NotificationEnded
 	// NotificationMethodNotAllowed: not a POST (405).
 	NotificationMethodNotAllowed
@@ -99,6 +100,10 @@ const (
 	// return normally (a panic or runtime.Goexit), and the handler wrote
 	// no answer; net/http closes the connection. Status is 0.
 	NotificationNotAnswered
+	// NotificationBusy: another notification of its subscription was being
+	// handled, so it was answered 503 with Retry-After at once, not passed
+	// on; the server sends it again. Since v0.15.0.
+	NotificationBusy
 )
 
 var notificationOutcomes = [...]string{
@@ -112,6 +117,7 @@ var notificationOutcomes = [...]string{
 	NotificationInvalid:          "invalid",
 	NotificationNotTaken:         "not taken",
 	NotificationNotAnswered:      "not answered",
+	NotificationBusy:             "busy",
 }
 
 func (o NotificationOutcome) String() string {
@@ -150,10 +156,13 @@ type NotificationReport struct {
 // a notification only when its content differs from the previous one of the
 // same subscription. The notifications of a subscription are handled one at
 // a time: a notification that comes while handle runs for another of the
-// same subscription waits for its turn for as long as its request lasts,
-// and is answered 503 (NotificationEnded) when its request ends first. The
-// handler holds none of its locks while handle runs, so handle may post a
-// notification to the handler itself. It is safe for concurrent use.
+// same subscription is answered 503 with Retry-After at once
+// (NotificationBusy, counted by BusyAnswers), so that no request waits for
+// handle, and the server sends it again. The handler holds none of its
+// locks while handle runs, so handle may post a notification to the
+// handler itself: that one is answered 503. Before v0.15.0 such a
+// notification waited for its turn for as long as its request lasted. It
+// is safe for concurrent use.
 type NotificationHandler struct {
 	handle func(ctx context.Context, n *ieee20305.Notification) error
 	cfg    NotificationConfig
@@ -161,7 +170,15 @@ type NotificationHandler struct {
 	mu   sync.Mutex
 	subs map[string]*notified // by subscription
 	tick uint64
+	busy atomic.Uint64
 }
+
+// BusyAnswers returns the notifications answered 503 because another of
+// their subscription was being handled (NotificationBusy). Since v0.15.0.
+func (h *NotificationHandler) BusyAnswers() uint64 { return h.busy.Load() }
+
+// errBusy is the Err of a NotificationBusy report.
+var errBusy = fmt.Errorf("%w: client: another notification of the subscription is being handled", ieee20305.ErrUnavailable)
 
 // notified is what the handler remembers of a subscription.
 type notified struct {
@@ -261,8 +278,10 @@ func (h *NotificationHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	defer h.release(sub)
 	select {
 	case sub.turn <- struct{}{}:
-	case <-r.Context().Done():
-		answer(http.StatusServiceUnavailable, NotificationEnded, r.Context().Err(), "")
+	default:
+		h.busy.Add(1)
+		w.Header().Set("Retry-After", "1")
+		answer(http.StatusServiceUnavailable, NotificationBusy, errBusy, "")
 		return
 	}
 	defer func() { <-sub.turn }()

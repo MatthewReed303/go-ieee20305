@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -216,21 +217,41 @@ type Scheduler struct {
 	maxEvents   int // 0: none
 	queueSize   int // 0: none
 
-	mu      sync.Mutex
-	events  map[string]*entry
-	subs    map[*subscriber]struct{}
+	// reads numbers the reads of the Clock: each method reads Now before
+	// it takes mu (see now).
+	reads atomic.Uint64
+
+	mu     sync.Mutex
+	events map[string]*entry
+	subs   map[*subscriber]struct{}
+	// timer is the Stopper of the timer set for timerAt, once AfterFunc
+	// returned it; timerAt is zero when no timer is set or being set.
 	timer   Stopper
 	timerAt time.Time
 	gen     uint64
-	closed  bool
-	wg      sync.WaitGroup
-	stats   Stats
+	// last is the latest time a method applied, and lastRead the number
+	// of the read of the Clock that gave it.
+	last     time.Time
+	lastRead uint64
+	// arming is the timer that unlock sets (AfterFunc), and stopping the
+	// timers it stops, outside mu.
+	arming   *arming
+	stopping []Stopper
+	closed   bool
+	wg       sync.WaitGroup
+	stats    Stats
 	// evaluations counts the calls of evaluate, and checks the windows it
 	// compared an event with: the cost the tests bound. scanAll makes
 	// evaluate compare each event with every window, for the tests to
 	// compare the plans.
 	evaluations, checks uint64
 	scanAll             bool
+}
+
+// arming is a timer to set: after d, for generation gen.
+type arming struct {
+	d   time.Duration
+	gen uint64
 }
 
 // entry is the state of one event.
@@ -276,6 +297,56 @@ func New(o Options) *Scheduler {
 		s.queueSize = 4 * min(s.maxEvents, math.MaxInt/4)
 	}
 	return s
+}
+
+// read reads the Clock, before the caller takes s.mu: the Clock is code of
+// the application, which runs with no lock of the Scheduler held. It
+// returns the time and the number of the read, for now.
+func (s *Scheduler) read() (time.Time, uint64) {
+	n := s.reads.Add(1)
+	return s.clock.Now(), n
+}
+
+// now returns the time a method applies, from its read t of number n. The
+// caller holds s.mu. A read that a later read overtook on its way to the
+// lock gives the time of that one, so that the events never go back in
+// time because two calls took the lock in another order than they read
+// the Clock; a Clock that goes back between two calls still does.
+func (s *Scheduler) now(t time.Time, n uint64) time.Time {
+	if n < s.lastRead {
+		if t.Before(s.last) {
+			return s.last
+		}
+		return t
+	}
+	s.last, s.lastRead = t, n
+	return t
+}
+
+// unlock releases s.mu, and then stops and sets the timers the work under
+// it asked for: AfterFunc and Stop are code of the application, which runs
+// with no lock of the Scheduler held.
+func (s *Scheduler) unlock() {
+	arm, stops := s.arming, s.stopping
+	s.arming, s.stopping = nil, nil
+	s.mu.Unlock()
+	for _, t := range stops {
+		t.Stop()
+	}
+	if arm == nil {
+		return
+	}
+	t := s.clock.AfterFunc(arm.d, func() { s.fire(arm.gen) })
+	s.mu.Lock()
+	if s.gen == arm.gen && !s.closed && !s.timerAt.IsZero() && s.timer == nil {
+		s.timer = t
+		t = nil
+	}
+	s.mu.Unlock()
+	if t != nil {
+		// Armed again, fired or closed since: this one is stale.
+		t.Stop()
+	}
 }
 
 // rng returns the random source of the event mrid.
@@ -344,12 +415,13 @@ func abs(n int32) int32 {
 // state. A new event is refused when the Scheduler keeps MaxEvents events
 // (see Stats).
 func (s *Scheduler) Upsert(e Event) {
+	t, n := s.read()
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlock()
 	if s.closed {
 		return
 	}
-	now := s.clock.Now()
+	now := s.now(t, n)
 	var out []Transition
 	if r := s.upsert(e, now, &out); r != upserted {
 		return
@@ -367,12 +439,13 @@ func (s *Scheduler) Upsert(e Event) {
 // supersedes. It returns the number of new events it refused because the
 // Scheduler kept MaxEvents events.
 func (s *Scheduler) UpsertAll(evs []Event) (refused int) {
+	t, n := s.read()
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlock()
 	if s.closed {
 		return 0
 	}
-	now := s.clock.Now()
+	now := s.now(t, n)
 	var out []Transition
 	for _, e := range evs {
 		if s.upsert(e, now, &out) == rejected {
@@ -440,13 +513,14 @@ func (s *Scheduler) upsert(e Event, now time.Time, out *[]Transition) int {
 // delay within the larger magnitude of its randomizeStart and
 // randomizeDuration, but not past its end. Cancel does nothing to an unknown event or one in a terminal state.
 func (s *Scheduler) Cancel(mrid string, randomized bool) {
+	t, n := s.read()
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlock()
 	en, ok := s.events[mrid]
 	if s.closed || !ok {
 		return
 	}
-	now := s.clock.Now()
+	now := s.now(t, n)
 	var out []Transition
 	s.evaluate(now, &out)
 	s.cancel(en, randomized, now, &out)
@@ -485,8 +559,9 @@ func (s *Scheduler) Remove(mrid string) bool {
 // RemoveAll forgets the events of mrids as Remove does, and then resolves
 // the others once. It returns the number of events it forgot.
 func (s *Scheduler) RemoveAll(mrids []string) (removed int) {
+	t, n := s.read()
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlock()
 	if s.closed {
 		return 0
 	}
@@ -500,7 +575,7 @@ func (s *Scheduler) RemoveAll(mrids []string) (removed int) {
 		return 0
 	}
 	var out []Transition
-	s.evaluate(s.clock.Now(), &out)
+	s.evaluate(s.now(t, n), &out)
 	s.publish(out)
 	return removed
 }
@@ -638,32 +713,33 @@ func (s *Scheduler) arm(now time.Time, live []*entry) {
 		consider(en.cancelAt)
 		consider(en.we)
 	}
-	if s.timer != nil && next.Equal(s.timerAt) {
-		return
+	if !s.timerAt.IsZero() && next.Equal(s.timerAt) {
+		return // set, or being set by unlock
 	}
 	if s.timer != nil {
-		s.timer.Stop()
+		s.stopping = append(s.stopping, s.timer)
 		s.timer = nil
 	}
 	s.timerAt = next
+	s.gen++
+	s.arming = nil
 	if next.IsZero() {
 		return
 	}
-	s.gen++
-	g := s.gen
-	s.timer = s.clock.AfterFunc(next.Sub(now), func() { s.fire(g) })
+	s.arming = &arming{d: next.Sub(now), gen: s.gen}
 }
 
 // fire is the timer of generation g going off.
 func (s *Scheduler) fire(g uint64) {
+	t, n := s.read()
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlock()
 	if s.closed || g != s.gen {
 		return
 	}
 	s.timer, s.timerAt = nil, time.Time{}
 	var out []Transition
-	s.evaluate(s.clock.Now(), &out)
+	s.evaluate(s.now(t, n), &out)
 	s.publish(out)
 }
 
@@ -671,11 +747,11 @@ func (s *Scheduler) fire(g uint64) {
 // late. Until the instant the timer is set for, no event changes state, so
 // the events are not resolved again before it: a query costs no
 // resolution.
-func (s *Scheduler) refresh() {
+func (s *Scheduler) refresh(t time.Time, n uint64) {
 	if s.closed || s.timerAt.IsZero() {
 		return
 	}
-	now := s.clock.Now()
+	now := s.now(t, n)
 	if now.Before(s.timerAt) {
 		return
 	}
@@ -686,9 +762,10 @@ func (s *Scheduler) refresh() {
 
 // Get returns the event mrid in its current state.
 func (s *Scheduler) Get(mrid string) (Event, bool) {
+	t, n := s.read()
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.refresh()
+	defer s.unlock()
+	s.refresh(t, n)
 	en, ok := s.events[mrid]
 	if !ok {
 		return Event{}, false
@@ -698,9 +775,10 @@ func (s *Scheduler) Get(mrid string) (Event, bool) {
 
 // Events returns every event the Scheduler knows, in order of precedence.
 func (s *Scheduler) Events() []Event {
+	t, n := s.read()
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.refresh()
+	defer s.unlock()
+	s.refresh(t, n)
 	evs := make([]Event, 0, len(s.events))
 	for _, en := range s.events {
 		evs = append(evs, en.ev)
@@ -714,9 +792,10 @@ func (s *Scheduler) Events() []Event {
 // a randomized cancellation. ok is false when the event is not planned to
 // be active, because it is unknown or in a terminal state.
 func (s *Scheduler) Window(mrid string) (start, end time.Time, ok bool) {
+	t, n := s.read()
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.refresh()
+	defer s.unlock()
+	s.refresh(t, n)
 	en, found := s.events[mrid]
 	if !found || en.ev.Status.Terminal() {
 		return time.Time{}, time.Time{}, false
@@ -728,9 +807,10 @@ func (s *Scheduler) Window(mrid string) (start, end time.Time, ok bool) {
 // precedence, with their current state. For a time in the future, this is
 // the plan from the events known now.
 func (s *Scheduler) Active(at time.Time) []Event {
+	t, n := s.read()
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.refresh()
+	defer s.unlock()
+	s.refresh(t, n)
 	return s.activeAt(at)
 }
 
@@ -748,12 +828,13 @@ func (s *Scheduler) activeAt(at time.Time) []Event {
 // Timeline divides [from, to) into the segments in which the same events
 // are planned to be active, as Active reports them.
 func (s *Scheduler) Timeline(from, to time.Time) []Segment {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if !from.Before(to) {
 		return nil
 	}
-	s.refresh()
+	t, n := s.read()
+	s.mu.Lock()
+	defer s.unlock()
+	s.refresh(t, n)
 	cuts := []time.Time{from, to}
 	for _, en := range s.events {
 		for _, t := range []time.Time{en.ws, en.we} {
@@ -867,13 +948,17 @@ func (s *Scheduler) Close() {
 		return
 	}
 	s.closed = true
-	if s.timer != nil {
-		s.timer.Stop()
-		s.timer = nil
-	}
+	t := s.timer
+	s.timer, s.timerAt, s.arming, s.stopping = nil, time.Time{}, nil, nil
 	subs := s.subs
 	s.subs = nil
 	s.mu.Unlock()
+	// A timer of the operating system is stopped; Close calls no code of
+	// the application, so the Stop of another Clock is not called: its
+	// call finds the Scheduler closed and does nothing.
+	if tm, ok := t.(*time.Timer); ok {
+		tm.Stop()
+	}
 	for sub := range subs {
 		sub.stop()
 	}
