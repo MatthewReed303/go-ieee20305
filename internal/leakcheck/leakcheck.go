@@ -83,9 +83,13 @@ func (s Snapshot) newer() []Goroutine {
 }
 
 // ignored reports the goroutines the standard library keeps for the life
-// of the process once a feature is used, and those of the fuzzing engine.
+// of the process once a feature is used, those of the fuzzing engine, and
+// those the runtime starts to run cleanups and finalizers
+// (runtime.AddCleanup, as package unique and crypto use, and
+// runtime.SetFinalizer): the dump lists them while they run one, and
+// their number is the runtime's.
 func ignored(g Goroutine) bool {
-	for _, frame := range []string{"os/signal.loop", "testing.runFuzzing", "internal/fuzz."} {
+	for _, frame := range []string{"os/signal.loop", "testing.runFuzzing", "internal/fuzz.", "created by runtime."} {
 		if strings.Contains(g.Stack, "\n"+frame) {
 			return true
 		}
