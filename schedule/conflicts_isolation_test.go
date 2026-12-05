@@ -171,6 +171,40 @@ func TestConflictsThenClosed(t *testing.T) {
 	}
 }
 
+// A Conflicts that panics ends the Upsert that called it, which applies
+// nothing; the Scheduler holds no lock and goes on.
+func TestConflictsThatPanicsEndsOnlyItsUpsert(t *testing.T) {
+	var fail atomic.Bool
+	s := New(Options{Conflicts: func(a, b Event) bool {
+		if fail.Load() {
+			panic("conflicts")
+		}
+		return true
+	}})
+	defer s.Close()
+	start := time.Now().Add(time.Hour)
+	s.Upsert(Event{MRID: "A", Start: start, Duration: time.Hour})
+	fail.Store(true)
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("the panic of Conflicts did not reach its Upsert")
+			}
+		}()
+		s.Upsert(Event{MRID: "B", Start: start, Duration: time.Hour})
+	}()
+	if _, ok := s.Get("B"); ok {
+		t.Error("an Upsert whose Conflicts panicked applied its event")
+	}
+	fail.Store(false)
+	returns(t, "an Upsert after a Conflicts that panicked", func() {
+		s.Upsert(Event{MRID: "C", Start: start, Duration: time.Hour})
+	})
+	if _, ok := s.Get("C"); !ok {
+		t.Error("the Scheduler took no event after a Conflicts that panicked")
+	}
+}
+
 // returns runs f, and fails the test when it has not returned after 10s
 // (the goroutine is left: the test binary ends).
 func returns(t *testing.T, what string, f func()) {
