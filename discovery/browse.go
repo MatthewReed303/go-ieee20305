@@ -18,6 +18,7 @@ import (
 	ieee20305 "github.com/otfabric/go-ieee20305"
 	"github.com/otfabric/go-ieee20305/internal/callback"
 	"github.com/otfabric/go-ieee20305/internal/dnsmsg"
+	"github.com/otfabric/go-ieee20305/internal/lane"
 )
 
 // Intervals of the browser, variables so that tests can shorten them.
@@ -70,7 +71,14 @@ type BrowseOptions struct {
 	// (RFC 6762, section 5.4).
 	Unicast bool
 	// Logger receives the browser's log (see ieee20305.Logger), such as
-	// queries that cannot be sent; none when nil.
+	// queries that cannot be sent; none when nil. It runs on a goroutine
+	// of its own: browseLogQueue (16) records wait for it, and a record
+	// that finds them all waiting is dropped and counted
+	// (BrowseDroppedLogRecords). When the browsing ends, the Logger gets
+	// the records that wait for it, and BrowseAbandonedCallbacks counts
+	// its goroutine while it is in the Logger. Since v0.17.0; before, the
+	// Logger ran on the goroutines that read the responses, deliver and
+	// write the queries, and one that blocked held them.
 	Logger ieee20305.Logger
 }
 
@@ -103,10 +111,10 @@ func Browse(ctx context.Context, o BrowseOptions) (<-chan Service, error) {
 			return nil, err
 		}
 	}
+	inner := callback.Guard(ieee20305.ComponentLogger(o.Logger, "discovery"))
 	b := &browser{
 		t:        t,
 		ifi:      o.Interface,
-		log:      callback.Guard(ieee20305.ComponentLogger(o.Logger, "discovery")),
 		queries:  map[string]string{},
 		ptr:      map[string]map[string]time.Time{},
 		srv:      map[string]srvEntry{},
@@ -125,7 +133,12 @@ func Browse(ctx context.Context, o BrowseOptions) (<-chan Service, error) {
 		b.queries[strings.ToLower(n)] = subtypeLabel(s)
 		b.order = append(b.order, n)
 	}
+	b.logs = lane.New(lane.Options{Size: browseLogQueue, Start: b.startLogger, OnGoexit: func() {
+		inner.Errorf("the Logger did not return normally (runtime.Goexit): its record is lost")
+	}})
+	b.log = browseLogger{b.logs, inner}
 	if err := b.query(o.Unicast); err != nil {
+		b.logs.Stop()
 		_ = t.Close()
 		return nil, err
 	}
@@ -140,14 +153,68 @@ func Browse(ctx context.Context, o BrowseOptions) (<-chan Service, error) {
 // queries again.
 const browseQueue = 16
 
+// browseLogQueue bounds the log records that wait for the Logger of a
+// browser.
+const browseLogQueue = 16
+
+// droppedBrowseLogs counts the log records of every browser dropped
+// because browseLogQueue records waited for its Logger, or because its
+// browsing had ended.
+var droppedBrowseLogs atomic.Uint64
+
+// BrowseDroppedLogRecords returns the log records of every Browse dropped
+// because browseLogQueue (16) records already waited for its Logger, or
+// because its browsing had ended. Since v0.17.0.
+func BrowseDroppedLogRecords() uint64 { return droppedBrowseLogs.Load() }
+
+// browseLogger queues the records for the Logger of a browser on its lane,
+// and counts those dropped.
+type browseLogger struct {
+	l     *lane.Lane
+	inner ieee20305.Logger
+}
+
+func (g browseLogger) do(f func()) {
+	if !g.l.Do(f) {
+		droppedBrowseLogs.Add(1)
+	}
+}
+
+func (g browseLogger) Debugf(format string, args ...any) {
+	g.do(func() { g.inner.Debugf(format, args...) })
+}
+
+func (g browseLogger) Infof(format string, args ...any) {
+	g.do(func() { g.inner.Infof(format, args...) })
+}
+
+func (g browseLogger) Warnf(format string, args ...any) {
+	g.do(func() { g.inner.Warnf(format, args...) })
+}
+
+func (g browseLogger) Errorf(format string, args ...any) {
+	g.do(func() { g.inner.Errorf(format, args...) })
+}
+
+// browseLogWorker counts the goroutine of the Logger, while it is in the
+// Logger, as the goroutines in the transport are counted.
+type browseLogWorker struct{ b *browser }
+
+func (b *browser) startLogger() lane.Worker { return browseLogWorker{b} }
+
+func (w browseLogWorker) Enter() { w.b.enter() }
+func (w browseLogWorker) Leave() { w.b.leave() }
+func (browseLogWorker) End()     {}
+
 // abandonedBrowse counts the goroutines of ended browsers still in code of
 // their transport.
 var abandonedBrowse atomic.Int64
 
 // BrowseAbandonedCallbacks returns the goroutines of the browsing of every
 // Browse whose context is done and whose channel is closed that are still
-// in the code of its transport (ReadPacket, WritePacket or Close): they end
-// when it returns, and write nothing more. Since v0.14.0.
+// in the code of its transport (ReadPacket, WritePacket or Close), or, since
+// v0.17.0, in its Logger: they end when it returns, and write nothing more.
+// Since v0.14.0.
 func BrowseAbandonedCallbacks() int { return int(abandonedBrowse.Load()) }
 
 type srvEntry struct {
@@ -165,14 +232,16 @@ type browser struct {
 	t PacketTransport
 	// writes are the messages of queries for the sender.
 	writes chan []byte
-	// inTransport counts the goroutines in code of the transport, and
-	// ended is set when the channel is closed, both under mu: from then
-	// on they count in abandonedBrowse.
+	// inTransport counts the goroutines in code of the transport or of
+	// the Logger, and ended is set when the channel is closed, both under
+	// mu: from then on they count in abandonedBrowse.
 	mu          sync.Mutex
 	inTransport int
 	ended       bool
 	ifi         *net.Interface
-	log         ieee20305.Logger
+	// log queues the records for the Logger on logs.
+	log  ieee20305.Logger
+	logs *lane.Lane
 	// queries maps the lower-case names browsed for to their subtype
 	// label, "" for the service type; order lists them as given.
 	queries map[string]string
@@ -252,7 +321,7 @@ func (b *browser) queue(qs []dnsmsg.Question) error {
 	})
 }
 
-// enter and leave bracket code of the transport.
+// enter and leave bracket code of the transport, or of the Logger.
 func (b *browser) enter() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -272,7 +341,7 @@ func (b *browser) leave() {
 }
 
 // end notes that the channel is closed: the goroutines in code of the
-// transport count in abandonedBrowse.
+// transport or of the Logger count in abandonedBrowse.
 func (b *browser) end() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -351,6 +420,9 @@ func (b *browser) run(ctx context.Context, out chan<- Service) {
 			_ = b.t.Close()
 		}()
 		b.end()
+		// The Logger gets what is queued, on its goroutine, which is not
+		// waited for while it is in the Logger.
+		b.logs.Stop()
 		close(out)
 	}()
 
