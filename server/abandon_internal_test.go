@@ -264,7 +264,8 @@ func createActiveEvent(s *Server, i int) (string, error) {
 }
 
 // C1, C11. Each piece of application code held on a goroutine of the
-// server: Close returns, counts the goroutine (AbandonedCallbacks), and
+// server: Close returns within its drain (closeDrainWait), counts the
+// goroutine (AbandonedCallbacks), and
 // once the code returns the goroutine ends, and nothing is written.
 func TestCloseAbandonsHeldApplicationCode(t *testing.T) {
 	for _, c := range abandonCases {
@@ -284,6 +285,7 @@ func TestCloseAbandonsHeldApplicationCode(t *testing.T) {
 				}
 				closed := make(chan error, 1)
 				go func() { closed <- s.Close() }()
+				time.Sleep(closeDrainWait)
 				synctest.Wait()
 				select {
 				case err := <-closed:
@@ -314,8 +316,8 @@ func TestCloseAbandonsHeldApplicationCode(t *testing.T) {
 }
 
 // C4. Application code on a goroutine of the server that calls Close,
-// directly or from a goroutine it waits for: Close returns nil, without
-// waiting for the code that called it.
+// directly or from a goroutine it waits for: Close returns nil, waiting
+// for the code that called it no longer than its drain (closeDrainWait).
 func TestCloseFromApplicationCodeOfTheServer(t *testing.T) {
 	for _, c := range abandonCases {
 		for _, indirect := range []bool{false, true} {
@@ -340,6 +342,7 @@ func TestCloseFromApplicationCodeOfTheServer(t *testing.T) {
 					})
 					h.armed.Store(true)
 					run()
+					time.Sleep(closeDrainWait)
 					synctest.Wait()
 					select {
 					case err := <-closedFromCode:

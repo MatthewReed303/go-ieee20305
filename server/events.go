@@ -56,6 +56,13 @@ type events struct {
 	order   []string
 	ended   bool
 	wake    chan struct{}
+	// closed is set, under pmu, when the server closes: what is still to
+	// be written from then on is discarded and counted (discarded).
+	closed    bool
+	discarded atomic.Uint64
+	// idle has a token when a write ends, the scheduler's channel closes,
+	// or EventMetrics is told of a transition (finish).
+	idle chan struct{}
 	// writing are the events whose status a write goroutine writes, under
 	// pmu: their next transition waits in pending. slots has a value for
 	// each write that holds one of the statusWriters; done is closed by
@@ -71,9 +78,13 @@ type events struct {
 	logs *lane.Lane
 
 	// observed is the queue of the transitions written, for EventMetrics
-	// (nil without one); dropped counts those it had no room for.
-	// stopObserve ends observe.
-	observed chan schedule.Transition
+	// (nil without one); dropped counts those it had no room for, and
+	// those discarded at Close. queued and told count those it took and
+	// those observe told (finish). omu orders observe1 and the discard of
+	// the queue at Close. stopObserve ends observe.
+	observed      chan schedule.Transition
+	omu           sync.Mutex
+	queued1, told atomic.Uint64
 	// queued, when set (by tests), runs on the writer after observe1.
 	queued      func()
 	dropped     atomic.Uint64
@@ -103,8 +114,9 @@ var statusWriteWait = 30 * time.Second
 const eventLogQueue = 64
 
 func newEvents(s *Server) *events {
-	e := &events{s: s, pending: map[string]schedule.Transition{}, wake: make(chan struct{}, 1), stopObserve: make(chan struct{}),
-		writing: map[string]bool{}, slots: make(chan struct{}, statusWriters), done: make(chan struct{})}
+	e := &events{s: s, pending: map[string]schedule.Transition{}, wake: make(chan struct{}, 1), idle: make(chan struct{}, 1),
+		stopObserve: make(chan struct{}),
+		writing:     map[string]bool{}, slots: make(chan struct{}, statusWriters), done: make(chan struct{})}
 	e.logs = lane.New(lane.Options{Size: eventLogQueue, Start: func() lane.Worker { return s.goroutines.Start() }, OnGoexit: func() {
 		s.log.Errorf("the Logger did not return normally (runtime.Goexit) on a record of the writer of event statuses: the record is lost")
 	}})
@@ -128,13 +140,52 @@ func newEvents(s *Server) *events {
 	return e
 }
 
+// finish is the drain of Server.Close: it stops the scheduling of the
+// events, and waits, until ctx ends, for the writer to write what is
+// pending and for EventMetrics to be told of what was written.
+func (e *events) finish(ctx context.Context) {
+	// When ctx ends first, Close counts what drain had not taken, and the
+	// wait below ends at once.
+	_ = e.sched.Drain(ctx)
+	// The channel closes: drain (the goroutine) ends once every transition
+	// is pending.
+	e.sched.Close()
+	done := func() bool {
+		e.pmu.Lock()
+		defer e.pmu.Unlock()
+		return e.ended && len(e.pending) == 0 && len(e.writing) == 0 && e.told.Load() == e.queued1.Load()
+	}
+	for !done() {
+		select {
+		case <-e.idle:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
 // close stops the scheduling of the events, which ends drain and then the
-// writer, and stops observe.
+// writer, and stops observe. What is still to be written, and what
+// EventMetrics has not been told of, is discarded and counted.
 func (e *events) close() {
 	e.sched.Close()
 	e.stopOnce.Do(func() {
 		close(e.stopObserve)
 		close(e.done)
+		e.pmu.Lock()
+		e.closed = true
+		e.discarded.Add(uint64(len(e.pending)))
+		e.pmu.Unlock()
+		e.omu.Lock()
+		for queued := true; queued; {
+			select {
+			case <-e.observed:
+				e.dropped.Add(1)
+			default:
+				queued = false
+			}
+		}
+		e.omu.Unlock()
 	})
 	e.logs.Close()
 }
@@ -143,6 +194,14 @@ func (e *events) close() {
 func (e *events) signal() {
 	select {
 	case e.wake <- struct{}{}:
+	default:
+	}
+}
+
+// signalIdle wakes finish.
+func (e *events) signalIdle() {
+	select {
+	case e.idle <- struct{}{}:
 	default:
 	}
 }
@@ -158,10 +217,16 @@ func (e *events) drain(t *track.Goroutine, ch <-chan schedule.Transition) {
 			continue
 		}
 		e.pmu.Lock()
-		if _, ok := e.pending[tr.Event.MRID]; !ok {
+		_, ok := e.pending[tr.Event.MRID]
+		switch {
+		case e.closed:
+			e.discarded.Add(1)
+		case !ok:
 			e.order = append(e.order, tr.Event.MRID)
+			fallthrough
+		default:
+			e.pending[tr.Event.MRID] = tr
 		}
-		e.pending[tr.Event.MRID] = tr
 		e.pmu.Unlock()
 		e.signal()
 	}
@@ -169,6 +234,7 @@ func (e *events) drain(t *track.Goroutine, ch <-chan schedule.Transition) {
 	e.ended = true
 	e.pmu.Unlock()
 	e.signal()
+	e.signalIdle()
 }
 
 // next returns the next transition to write, of an event whose status no
@@ -208,12 +274,18 @@ func (e *events) next() (schedule.Transition, bool) {
 func (e *events) written(mrid string, tr schedule.Transition, again bool) {
 	e.pmu.Lock()
 	delete(e.writing, mrid)
-	if _, later := e.pending[mrid]; again && !later && !e.ended {
+	_, later := e.pending[mrid]
+	switch {
+	case !again || later:
+	case e.closed:
+		e.discarded.Add(1)
+	case !e.ended:
 		e.pending[mrid] = tr
 		e.order = append(e.order, mrid)
 	}
 	e.pmu.Unlock()
 	e.signal()
+	e.signalIdle()
 }
 
 // run hands the transitions to write to write goroutines (writeOne), as
@@ -231,6 +303,7 @@ func (e *events) run(t *track.Goroutine) {
 		select {
 		case e.slots <- struct{}{}:
 		case <-e.done:
+			e.discarded.Add(1)
 			return
 		}
 		wt := e.s.goroutines.Start()
@@ -305,16 +378,25 @@ func (e *events) contain(ctx context.Context, t schedule.Transition) (written, a
 }
 
 // observe1 queues the transition t, written, for EventMetrics; when the
-// queue is full it is dropped and counted (Stats.DroppedEventTransitions).
+// queue is full, or the server closed, it is dropped and counted
+// (Stats.DroppedEventTransitions).
 func (e *events) observe1(t schedule.Transition) {
 	if e.observed == nil {
 		return
 	}
+	e.omu.Lock()
 	select {
-	case e.observed <- t:
-	default:
+	case <-e.stopObserve:
 		e.dropped.Add(1)
+	default:
+		select {
+		case e.observed <- t:
+			e.queued1.Add(1)
+		default:
+			e.dropped.Add(1)
+		}
 	}
+	e.omu.Unlock()
 	if e.queued != nil {
 		e.queued()
 	}
@@ -352,10 +434,20 @@ func (e *events) observe(t *track.Goroutine) {
 			return
 		case tr := <-e.observed:
 			t.Enter()
-			e.transition(em, tr)
+			e.tell(em, tr)
 			t.Leave()
 		}
 	}
+}
+
+// tell tells em of the transition t, and counts it told however the call
+// ends.
+func (e *events) tell(em EventMetrics, t schedule.Transition) {
+	defer func() {
+		e.told.Add(1)
+		e.signalIdle()
+	}()
+	e.transition(em, t)
 }
 
 // transition tells em of the transition t.

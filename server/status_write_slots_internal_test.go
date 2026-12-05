@@ -12,6 +12,7 @@ import (
 
 // ctxIgnoringStore holds every Put of a status write, whatever its
 // context, until open closes, and keeps the most writes in it at once.
+// Released, it fails a Put whose context ended.
 type ctxIgnoringStore struct {
 	Store
 	in, most atomic.Int32
@@ -29,6 +30,9 @@ func (s *ctxIgnoringStore) Put(ctx context.Context, n *Node) error {
 		}
 		<-s.open
 		s.in.Add(-1)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
 	return s.Store.Put(ctx, n)
 }

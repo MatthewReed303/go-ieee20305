@@ -1022,6 +1022,9 @@ type Server struct {
 	// aggregator and then of the device: those of devices whose
 	// deviceInfo.ManagedBy is set (setDeviceLocked).
 
+	// closing is set when Close starts its drain, closed when it ends;
+	// drainOnce makes the first Close drain, and the others wait for it.
+
 	// res are the reservations of the domains of changes (reserve.go):
 	// of a device's registration, so that a device that posts its
 	// EndDevice twice at once gets one; of the deduplicating creations in
@@ -1078,7 +1081,9 @@ Admin returns the administration of the server.
 func (s *Server) Close() error
 ```
 
-Close stops what the server runs in the background: the delivery of notifications and the writing of the status of events. It ends their contexts, and waits until none of the server's goroutines runs code of the library, which does not block once the server is closed. It does not wait for code of the application: a goroutine of the server that is in it when Close returns is abandoned, and counted by AbandonedCallbacks until it ends. Close returns nil. The handler answers 503 after Close.
+Close stops what the server runs in the background: the delivery of notifications and the writing of the status of events.
+
+It first drains them, for closeDrainWait (1 s) at most: the handler answers 503 from then on, the scheduling of events stops, and the status writes still to be made, EventMetrics and the notifications to be sent get that long to finish. Close then ends their contexts, and counts what it discards: the status writes (Stats.DiscardedStatusWrites), the transitions EventMetrics was not told of (DroppedEventTransitions) and the notifications it cut short (DiscardedNotifications). It waits until none of the server's goroutines runs code of the library, which does not block once the server is closed. It does not wait for code of the application beyond the drain: a goroutine of the server that is in it when Close returns is abandoned, and counted by AbandonedCallbacks until it ends. Close returns nil. Before v0.17.0 Close drained nothing, and counted none of what it discarded.
 
 What may still run after Close returns is that application code only, and the server's code on the same goroutine until it ends:
 
@@ -1090,7 +1095,7 @@ None of it changes anything once it returns: changes of the store fail with ErrC
 
 A request in progress goes on: one whose Authorizer allows it after Close is refused (ErrDecisionEnded), and its changes of the store fail with ErrClosed; Close does not wait for requests (http.Server.Shutdown does).
 
-Close may be called more than once, from several goroutines at once, and from code of the application, which it does not wait for. Since v0.12.0 Close does not wait for code of the application; before, it waited for every goroutine of the server.
+Close may be called more than once, from several goroutines at once (the later calls wait for the drain of the first), and from code of the application, which it waits for no longer than the drain. Since v0.12.0 Close does not wait for code of the application beyond that; before, it waited for every goroutine of the server.
 
 #### func (Server) MetricsExtensions
 
@@ -1144,13 +1149,25 @@ type Stats struct {
 	NotificationSlotTimeouts uint64
 	// DroppedEventTransitions counts the transitions of events whose status
 	// the server wrote that EventMetrics was not told of: it had not taken
-	// the 256 before them yet. Since v0.12.0.
+	// the 256 before them yet, or the server closed first (since v0.17.0:
+	// those still queued when the drain of Close ended, and those written
+	// after it). Since v0.12.0.
 	DroppedEventTransitions uint64
 	// EventStatusWriteTimeouts counts the writes of the status of an event
 	// that did not finish within 30 s: the reservation of the event stayed
 	// held, or the Store did not return. Each was tried again, unless a
-	// later transition of its event replaced it. Since v0.16.0.
+	// later transition of its event replaced it, or the server closed.
+	// Since v0.16.0.
 	EventStatusWriteTimeouts uint64
+	// DiscardedStatusWrites counts the writes of the status of an event
+	// that Close discarded: still to be written when its drain ended, or
+	// to be tried again after a timeout once the server closed. Since
+	// v0.17.0.
+	DiscardedStatusWrites uint64
+	// DiscardedNotifications counts the subscriptions whose notification
+	// Close cut short: one that was to be sent when its drain ended, or
+	// whose delivery was in progress then. Since v0.17.0.
+	DiscardedNotifications uint64
 }
 ```
 

@@ -182,8 +182,8 @@ func TestNotificationSlotWaitBounded(t *testing.T) {
 		synctest.Wait()
 		start = time.Now()
 		_ = h.s.Close()
-		if d := time.Since(start); d != 0 {
-			t.Errorf("Close took %v", d)
+		if d := time.Since(start); d > closeDrainWait {
+			t.Errorf("Close took %v, more than its drain", d)
 		}
 		if n := len(h.ls.got); n != 0 {
 			t.Errorf("delivered %d", n)
@@ -230,8 +230,8 @@ func TestNotificationShareWaitEndsWithClose(t *testing.T) {
 		}
 		start := time.Now()
 		_ = h.s.Close()
-		if d := time.Since(start); d != 0 {
-			t.Errorf("Close took %v", d)
+		if d := time.Since(start); d > closeDrainWait {
+			t.Errorf("Close took %v, more than its drain", d)
 		}
 		if st := h.s.Stats(); st.NotificationSlotTimeouts != 0 {
 			t.Errorf("stats %+v", st)
@@ -331,8 +331,8 @@ func TestCloseWithSlowReceiversHeld(t *testing.T) {
 		if err := s.Close(); err != nil {
 			t.Errorf("Close = %v", err)
 		}
-		if d := time.Since(start); d != 0 {
-			t.Errorf("Close took %v with the receivers held", d)
+		if d := time.Since(start); d > closeDrainWait {
+			t.Errorf("Close took %v with the receivers held, more than its drain", d)
 		}
 		synctest.Wait()
 		if n := s.AbandonedCallbacks(); n != 4 {

@@ -289,7 +289,10 @@ type Server struct {
 	// aggregator and then of the device: those of devices whose
 	// deviceInfo.ManagedBy is set (setDeviceLocked).
 	managed map[string]map[string]struct{}
-	closed  bool
+	// closing is set when Close starts its drain, closed when it ends;
+	// drainOnce makes the first Close drain, and the others wait for it.
+	closing, closed bool
+	drainOnce       sync.Once
 
 	// res are the reservations of the domains of changes (reserve.go):
 	// of a device's registration, so that a device that posts its
@@ -338,20 +341,33 @@ type Stats struct {
 	NotificationSlotTimeouts uint64
 	// DroppedEventTransitions counts the transitions of events whose status
 	// the server wrote that EventMetrics was not told of: it had not taken
-	// the 256 before them yet. Since v0.12.0.
+	// the 256 before them yet, or the server closed first (since v0.17.0:
+	// those still queued when the drain of Close ended, and those written
+	// after it). Since v0.12.0.
 	DroppedEventTransitions uint64
 	// EventStatusWriteTimeouts counts the writes of the status of an event
 	// that did not finish within 30 s: the reservation of the event stayed
 	// held, or the Store did not return. Each was tried again, unless a
-	// later transition of its event replaced it. Since v0.16.0.
+	// later transition of its event replaced it, or the server closed.
+	// Since v0.16.0.
 	EventStatusWriteTimeouts uint64
+	// DiscardedStatusWrites counts the writes of the status of an event
+	// that Close discarded: still to be written when its drain ended, or
+	// to be tried again after a timeout once the server closed. Since
+	// v0.17.0.
+	DiscardedStatusWrites uint64
+	// DiscardedNotifications counts the subscriptions whose notification
+	// Close cut short: one that was to be sent when its drain ended, or
+	// whose delivery was in progress then. Since v0.17.0.
+	DiscardedNotifications uint64
 }
 
 // Stats returns the counters of s.
 func (s *Server) Stats() Stats {
 	return Stats{RefusedResources: s.refused.Load(), TrimmedResources: s.trimmed.Load(),
 		RefusedNotificationURIs: s.uriRefused.Load(), NotificationSlotTimeouts: s.notifier.slotTimeouts.Load(),
-		DroppedEventTransitions: s.events.dropped.Load(), EventStatusWriteTimeouts: s.events.timeouts.Load()}
+		DroppedEventTransitions: s.events.dropped.Load(), EventStatusWriteTimeouts: s.events.timeouts.Load(),
+		DiscardedStatusWrites: s.events.discarded.Load(), DiscardedNotifications: s.notifier.discarded.Load()}
 }
 
 // deviceInfo is what the server knows of a device by its LFDI.
@@ -503,12 +519,21 @@ func (s *Server) bootstrap(ctx context.Context) error {
 }
 
 // Close stops what the server runs in the background: the delivery of
-// notifications and the writing of the status of events. It ends their
-// contexts, and waits until none of the server's goroutines runs code of
-// the library, which does not block once the server is closed. It does not
-// wait for code of the application: a goroutine of the server that is in
-// it when Close returns is abandoned, and counted by AbandonedCallbacks
-// until it ends. Close returns nil. The handler answers 503 after Close.
+// notifications and the writing of the status of events.
+//
+// It first drains them, for closeDrainWait (1 s) at most: the handler
+// answers 503 from then on, the scheduling of events stops, and the status
+// writes still to be made, EventMetrics and the notifications to be sent
+// get that long to finish. Close then ends their contexts, and counts what
+// it discards: the status writes (Stats.DiscardedStatusWrites), the
+// transitions EventMetrics was not told of (DroppedEventTransitions) and
+// the notifications it cut short (DiscardedNotifications). It waits until
+// none of the server's goroutines runs code of the library, which does not
+// block once the server is closed. It does not wait for code of the
+// application beyond the drain: a goroutine of the server that is in it
+// when Close returns is abandoned, and counted by AbandonedCallbacks until
+// it ends. Close returns nil. Before v0.17.0 Close drained nothing, and
+// counted none of what it discarded.
 //
 // What may still run after Close returns is that application code only,
 // and the server's code on the same goroutine until it ends:
@@ -533,16 +558,34 @@ func (s *Server) bootstrap(ctx context.Context) error {
 // with ErrClosed; Close does not wait for requests (http.Server.Shutdown
 // does).
 //
-// Close may be called more than once, from several goroutines at once, and
-// from code of the application, which it does not wait for. Since v0.12.0
-// Close does not wait for code of the application; before, it waited for
-// every goroutine of the server.
+// Close may be called more than once, from several goroutines at once
+// (the later calls wait for the drain of the first), and from code of the
+// application, which it waits for no longer than the drain. Since v0.12.0
+// Close does not wait for code of the application beyond that; before, it
+// waited for every goroutine of the server.
 func (s *Server) Close() error {
+	s.drainOnce.Do(s.drain)
 	s.mu.Lock()
 	s.closed = true
 	s.mu.Unlock()
 	s.closeBackground()
 	return nil
+}
+
+// closeDrainWait bounds the drain of Close.
+var closeDrainWait = time.Second
+
+// drain is the first part of Close: the handler answers 503 from now on,
+// and the status writes, EventMetrics and the notifications get
+// closeDrainWait to finish what they have to do.
+func (s *Server) drain() {
+	s.mu.Lock()
+	s.closing = true
+	s.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), closeDrainWait)
+	defer cancel()
+	s.events.finish(ctx)
+	s.notifier.finish(ctx)
 }
 
 // closeBackground stops the notifier and the events, and waits until no
@@ -569,6 +612,13 @@ func (s *Server) isClosed() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.closed
+}
+
+// isClosing reports whether Close was called: the handler answers 503.
+func (s *Server) isClosing() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closing || s.closed
 }
 
 // Store returns the store of the server. Changes made through it notify
