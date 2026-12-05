@@ -79,6 +79,7 @@ Each fails on v0.17.0.
 
 - discovery: `TestBrowseLoggerThatBlocksHoldsNoBrowsing` and `TestBrowseWithAHeldTransport` first wait for the browsers of earlier tests to leave their transport and Logger. `BrowseAbandonedCallbacks` counts every `Browse`, and in a shuffled run one of an earlier test could return during theirs.
 - e2e: `TestObservability` waits for the client's `Metrics`, which may come after its calls returned.
+- internal/leakcheck: the runtime's cleanup and finalizer goroutines are also recognised by their entry function (`runtime.runCleanups`, `runtime.runfinq`, `runtime.runFinalizers`), because a goroutine dump need not name their creator. The goroutine checks of agent, discovery and server no longer count one that runs a cleanup (#36).
 
 ---
 
