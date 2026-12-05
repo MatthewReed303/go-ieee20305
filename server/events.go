@@ -326,7 +326,8 @@ func (e *events) observe1(t schedule.Transition) {
 // observe tells EventMetrics of the transitions written, in order, until
 // the server closes; it reports none after that. A method that panics is
 // stopped there and logged; one that ends the goroutine (runtime.Goexit)
-// is logged, and observe goes on on a new goroutine.
+// is logged, after observe goes on on a new goroutine. Both log through
+// the writers' queue (log), which observe does not wait for.
 func (e *events) observe(t *track.Goroutine) {
 	defer t.End()
 	ended := false
@@ -334,9 +335,9 @@ func (e *events) observe(t *track.Goroutine) {
 		if ended {
 			return
 		}
-		e.s.log.Errorf("EventMetrics.OnEventTransition did not return normally (runtime.Goexit): the transitions go on being reported")
 		nt := e.s.goroutines.Start()
 		go e.observe(nt)
+		e.log.Errorf("EventMetrics.OnEventTransition did not return normally (runtime.Goexit): the transitions go on being reported")
 	}()
 	em := e.s.metrics.(EventMetrics)
 	for {
@@ -362,7 +363,7 @@ func (e *events) observe(t *track.Goroutine) {
 
 // transition tells em of the transition t.
 func (e *events) transition(em EventMetrics, t schedule.Transition) {
-	defer callback.Rescue(e.s.log, "EventMetrics.OnEventTransition")
+	defer callback.Rescue(e.log, "EventMetrics.OnEventTransition")
 	name, _ := e.s.profile.ElementName(t.Event.Value)
 	em.OnEventTransition(name.Local, t.From, t.To)
 }
