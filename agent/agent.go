@@ -13,6 +13,7 @@ import (
 	ieee20305 "github.com/otfabric/go-ieee20305"
 	"github.com/otfabric/go-ieee20305/client"
 	"github.com/otfabric/go-ieee20305/internal/callback"
+	"github.com/otfabric/go-ieee20305/internal/clocks"
 	"github.com/otfabric/go-ieee20305/internal/lane"
 	"github.com/otfabric/go-ieee20305/internal/track"
 	"github.com/otfabric/go-ieee20305/schedule"
@@ -140,6 +141,16 @@ type Config struct {
 	OnDefaultDERControl func(ctx context.Context, d any) error
 	// Clock is the clock of the events: the local clock corrected to the
 	// server's when nil.
+	//
+	// The agent reads its Now in New, and after that once per poll on a
+	// goroutine of its own, which no poll waits for: a reading that has
+	// not returned when the next is due leaves that one out. Between two
+	// readings the agent keeps the time of its events by the operating
+	// system's clock, corrected by the last reading, with timers of the
+	// operating system: its AfterFunc is not called. Before v0.17.0 the
+	// scheduling of the events called Now and AfterFunc on Run's
+	// goroutine, and on their timers, and the polls stopped while a call
+	// blocked.
 	Clock schedule.Clock
 	// Seed seeds the randomization of the events: the SFDI when zero.
 	Seed uint64
@@ -165,8 +176,12 @@ type Agent struct {
 	c   *client.Client
 	log ieee20305.Logger
 
-	clock schedule.Clock
-	loops [functionSets]*eventLoop
+	// clock is the clock of the events: offsetClock, or eventTime, which
+	// follows Config.Clock as clockReads reads it.
+	clock      schedule.Clock
+	eventTime  clocks.Offset
+	clockReads *lane.Lane
+	loops      [functionSets]*eventLoop
 	// maxEvents is the bound of Config.MaxEvents: 0 for none.
 	maxEvents int
 	// ctx is the context of the agent's own work (handlers, Responses),
@@ -261,9 +276,14 @@ func New(cfg Config) (*Agent, error) {
 	case cfg.MaxEvents > 0:
 		a.maxEvents = cfg.MaxEvents
 	}
-	a.clock = cfg.Clock
-	if a.clock == nil {
-		a.clock = offsetClock{a}
+	a.clock = offsetClock{a}
+	if cfg.Clock != nil {
+		a.eventTime.Set(cfg.Clock.Now())
+		a.clock = &a.eventTime
+		a.clockReads = lane.New(lane.Options{Size: 1, Start: func() lane.Worker { return a.goroutines.Start() },
+			OnGoexit: func() {
+				inner.Errorf("Config.Clock's Now did not return normally (runtime.Goexit): the clock is read again at the next poll")
+			}})
 	}
 	seed := cfg.Seed
 	if seed == 0 {
@@ -443,6 +463,7 @@ func (a *Agent) endDevice(ctx context.Context) (*ieee20305.EndDevice, error) {
 // poll reads the device's FunctionSetAssignments and hands them to
 // OnAssignments.
 func (a *Agent) poll(ctx context.Context) error {
+	a.readClock()
 	ed := a.State().EndDevice
 	var fsas []*ieee20305.FunctionSetAssignments
 	a.mu.Lock()

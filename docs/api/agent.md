@@ -45,6 +45,9 @@ ErrNotStarted is matched by a call that needs what Start reads from the server (
 ```go
 type Agent struct {
 
+	// clock is the clock of the events: offsetClock, or eventTime, which
+	// follows Config.Clock as clockReads reads it.
+
 	// maxEvents is the bound of Config.MaxEvents: 0 for none.
 
 	// ctx is the context of the agent's own work (handlers, Responses),
@@ -323,6 +326,16 @@ type Config struct {
 	OnDefaultDERControl func(ctx context.Context, d any) error
 	// Clock is the clock of the events: the local clock corrected to the
 	// server's when nil.
+	//
+	// The agent reads its Now in New, and after that once per poll on a
+	// goroutine of its own, which no poll waits for: a reading that has
+	// not returned when the next is due leaves that one out. Between two
+	// readings the agent keeps the time of its events by the operating
+	// system's clock, corrected by the last reading, with timers of the
+	// operating system: its AfterFunc is not called. Before v0.17.0 the
+	// scheduling of the events called Now and AfterFunc on Run's
+	// goroutine, and on their timers, and the polls stopped while a call
+	// blocked.
 	Clock schedule.Clock
 	// Seed seeds the randomization of the events: the SFDI when zero.
 	Seed uint64

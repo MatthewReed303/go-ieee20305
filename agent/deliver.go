@@ -42,6 +42,22 @@ func (a *Agent) newLanes(inner ieee20305.Logger) {
 func (a *Agent) closeLanes() {
 	a.obs.Close()
 	a.deliveries.Close()
+	if a.clockReads != nil {
+		a.clockReads.Close()
+	}
+}
+
+// readClock has Config.Clock read on its own lane, which the caller does
+// not wait for: the time of the events follows it (eventTime). A reading
+// queued already makes this one needless.
+func (a *Agent) readClock() {
+	if a.clockReads == nil {
+		return
+	}
+	a.clockReads.Do(func() {
+		defer callback.Rescue(a.log, "Config.Clock")
+		a.eventTime.Set(a.cfg.Clock.Now())
+	})
 }
 
 // DroppedObservations returns the log records and Metrics.OnPoll and
