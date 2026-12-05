@@ -55,7 +55,10 @@ Consumers in the organisation (the org go.mod search finds ieee20305ctl and ieee
 
 ### Fixed
 
-- The bounded queues that run application code off the caller's goroutine (the `Logger` and `Metrics` of the agent, server, client, `Browse` and `Advertise`, the agent's deliveries and clock reads) reported their goroutine as ended before the worker's `End` had run. An owner that waited for that end could still find the goroutine counted as running. The end is now reported once `End` has run. `TestOrderDropAndClose` is the regression test: it failed in about 1 of 2000 runs, on v0.17.0 too, and in 0 of 2000 after the fix.
+- discovery: right after `Advertisement.Close`, `AbandonedCallbacks` could count for a moment the goroutine of the advertisement's `Logger`, which had already returned from its last call. `Close` waits for that goroutine through its queue (`internal/lane`), and the queue reported the goroutine as ended before the worker's `End`, which takes it off the count, had run. The queue now reports the end after `End`. The agent, the server, the client and `Browse` were not affected: their counts do not depend on that report. Regression tests:
+  - `TestCloseWithAHeldWriteIsBounded`: under `-race -count=200 -cpu 4` it failed before the fix with "AbandonedCallbacks = 2 with the write held, want 1", and in 98 of 100 runs with a yield forced after the end.
+  - `TestOrderDropAndClose`: failed in about 1 of 2000 runs on v0.17.0.
+  - Both pass in every run after the fix.
 
 ### Documentation
 
