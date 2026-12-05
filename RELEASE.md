@@ -6,6 +6,141 @@ ends it, is the release's notes. Before v1.0.0 a minor release may change the
 API. From v0.5.0 the nested module tlsccm is released on its own, with its
 notes in [tlsccm/RELEASE.md](tlsccm/RELEASE.md).
 
+## v0.17.0
+
+**Date:** 2026-12-05
+**Previous release:** v0.16.0
+
+### Summary
+
+No code of the application runs any longer on the goroutines that every
+event or every poll shares. A server's event timer and an agent's poll
+loop read no clock of the application: they keep time by the operating
+system's clock, corrected by the last reading, which requests (server) or
+a goroutine of its own (agent) make. An agent tells `Metrics.OnResponse`
+on its observation goroutine. A `schedule.Scheduler` calls
+`Options.Conflicts` with no lock held. A `discovery` browser calls its
+`Logger` on a goroutine of its own. `Close` of a server and of an agent
+lets the work queued finish for one second, then discards and counts the
+rest. A new server schedules the events of its store when it starts. A
+server sends no notifications to a device it has no record of, and by
+default an aggregator registers only the devices assigned to it.
+
+### Breaking
+
+gorelease against v0.16.0 reports seven compatible additions and no incompatible change. No option restores a behaviour this release removes. These behaviours change:
+
+- server: **the timer of the events reads neither `Config.Clock` nor `Config.EventClock`, and `EventClock`'s `AfterFunc` is not called.**
+  - Before: the scheduler's timer goroutine, which activates the events of every device, called `Now` (and `EventClock.AfterFunc`); a call that blocked held every event of every device in its state.
+  - Now: the server reads `EventClock.Now` when a request or an `Admin` call changes the store, and `Clock` wherever it needs the time, on the goroutines of requests, `Admin` calls, status writes and notifications; between two readings it keeps the time of the events by the operating system's clock, corrected by the last reading, with timers of the operating system.
+  - Who notices: a test that drives the events with a fake `EventClock` and its `AfterFunc`. Advance the fake clock, then change a resource (any change reads it), or run the test in a `testing/synctest` bubble and let time pass.
+- agent: **`Config.Clock` is read in `New` and then once per poll on a goroutine of its own, and its `AfterFunc` is not called.**
+  - Before: the scheduling called `Now` and `AfterFunc` on `Run`'s goroutine and on their timers; a call that blocked stopped the polls.
+  - Now: a reading that has not returned when the next is due leaves that one out; between readings the agent keeps time as the server does. `Close` abandons a goroutine held in the clock, counted (`AbandonedCallbacks`).
+  - Who notices: a test that drives an agent's events with a fake clock's `AfterFunc`; let a poll read the clock after advancing it.
+- agent: **`Metrics.OnResponse` runs on the agent's observation goroutine**, with the `Logger` and `Metrics.OnPoll`, from the same queue of 64 (`DroppedObservations`).
+  - Before: it ran on the goroutine that posted the Response, the poll loop for a Response sent again, and a call that blocked stopped the polls.
+  - Who notices: code that expects `OnResponse` before the post of the Response returns, or none after `Run` returns.
+- server, agent: **`Close` waits for the work queued for one second at most, then discards and counts the rest.**
+  - Server: the status writes still to be made, the transitions queued for `EventMetrics` and the notifications queued get one second to finish; what is left is counted in `Stats.DiscardedStatusWrites`, `Stats.DroppedEventTransitions` and `Stats.DiscardedNotifications`. Requests that come meanwhile are answered 503.
+  - Agent: the handlers get one second to take the transitions queued for them, with the agent's context, so that their Responses are posted; the transitions left are counted in `EventStats(fs).Dropped`; log records and `Metrics` calls after `Close` are dropped and counted (`DroppedObservations`).
+  - Before: `Close` returned at once and dropped all of it, uncounted.
+  - Who notices: code that measures how long `Close` takes (up to one second more when work is queued), or that reads these counters after `Close`.
+- schedule: **`Options.Conflicts` is called with no lock of the `Scheduler` held**, by the `Upsert` or `UpsertAll` that adds or changes an event, once for each pair of overlapping events; the answers are kept until one of the two changes. `Close` counts the transitions it discards in `Stats().Dropped`; `Drain` (new) lets the subscribers take what is queued first.
+  - Before: `evaluate` called it with the lock held, at every change, timer and query; one that blocked held the `Scheduler`, one that called it deadlocked, and one that panicked could leave the event applied.
+  - Who notices: a `Conflicts` that is not a pure function of its two events (its answers are now kept), or that counts its calls.
+- server: **the failure of `EventMetrics` (a panic or `runtime.Goexit`) is logged after its replacement starts, through the writers' queue.** Before, the `Logger` was called first, and one that blocked held every transition after it.
+- server: **a status write keeps its slot until the `Store` returns**, so that at most 16 writes are in the `Store` at once, whatever it does with its context. The write is still counted after 30 s (`Stats.EventStatusWriteTimeouts`) and tried again when it failed.
+  - Who notices: a `Store` that ignores the end of its context; while 16 of its calls are held, the next status writes wait.
+- server: **a new server schedules the events of its store when it starts**: those that ended no longer ago than `EventRetention`. Their status follows from the time, as if the server had run all along. `New` fails when the store cannot list them.
+  - Before: a server scheduled an event only when it was told of a change of it, and the status of the others stayed as the last server left it.
+  - Who notices: a server over a persistent `Store` that holds events; their EventStatus is written at start.
+- server: **a device the server has no record of** (an EndDevice found in a store of v0.10.0 or before) **is sent no notifications** until it posts its EndDevice or the operator provisions it (`Admin.ProvisionDevice`). The notifications so withheld are counted (`Stats.WithheldNotifications`); a cancellation withheld deletes its subscription.
+  - Before: they were sent.
+  - Who notices: a server over a store of v0.10.0 or before whose devices subscribed. Provision those devices to resume their notifications.
+- server: **secure default: an aggregator registers only the devices the operator assigned it** (`DeviceSpec.ManagedBy`). First-claim enrolment, in which the first aggregator to post the EndDevice of an LFDI the server was not given registers and manages it (as CSIP-AUS aggregators enrol the devices of their sites), is an explicit opt-in: `Config.AggregatorFirstClaim`. Read the warning in [SECURITY.md](SECURITY.md#device-identity) before enabling it. `Config.AssignedDevicesOnly` is deprecated: it is the default, and set it overrides `AggregatorFirstClaim`.
+  - Before: first claim was the default; `AssignedDevicesOnly` turned it off.
+  - Who notices: a deployment whose aggregators enrol devices the operator did not provision: their posts are answered 403. Provision the devices with `DeviceSpec.ManagedBy`, or set `AggregatorFirstClaim`.
+- discovery: **`Browse` calls its `Logger` on a goroutine of its own, from a queue of 16; a record that finds it full, or that comes after the browsing ended, is dropped and counted (`BrowseDroppedLogRecords`).** `BrowseAbandonedCallbacks` also counts a `Logger` call still in progress when the browsing ended.
+  - Before: the goroutines that read the responses, deliver and write the queries called the `Logger`; one that blocked held the browsing, and the channel was not closed when the context ended.
+  - Who notices: code that expects a record before the call that made it returns.
+
+Migration:
+
+```go
+// A server whose aggregators enrol the devices of their sites by first
+// claim (as before v0.17.0): opt in, knowing what it allows.
+cfg := server.Config{AggregatorFirstClaim: true}
+// The default instead: provision each device for its aggregator.
+_, err := srv.Admin().ProvisionDevice(ctx, server.DeviceSpec{LFDI: device, ManagedBy: aggregator})
+
+// After Close, the work Close discarded:
+st := srv.Stats()
+_ = st.DiscardedStatusWrites + st.DroppedEventTransitions + st.DiscardedNotifications
+_ = ag.EventStats(agent.DER).Dropped
+```
+
+Consumers in the organisation (the org go.mod search finds ieee20305ctl and ieee20305-interop; the sast-triage probe modules are not consumers):
+
+- ieee20305ctl (go-ieee20305 v0.16.0):
+  - `cmd/client` sets `Metrics.OnEvent` and `Metrics.OnResponse` (`cmd/client/run.go:99,119`): `OnResponse` now runs on the observation goroutine, so its record can follow the post, and can follow the return of `Run`; it already waits after `Close` until `AbandonedCallbacks` is 0. `Close` takes up to one second more while a handler is slow. It sets no `Config.Clock`.
+  - `cmd/server` implements `EventMetrics.OnEventTransition` (`internal/site/site.go:623`) and reports `Stats().DroppedEventTransitions` (`cmd/server/root.go:346`): the transitions `Close` discards are now in that count, and `Close` lets `OnEventTransition` take those queued for up to one second. It sets no `Clock` or `EventClock`, and runs on the memory store, so the events loaded at start and the devices with no record do not apply.
+  - Its flag `--assigned-devices-only` (`cmd/server/root.go:71`) sets the deprecated `AssignedDevicesOnly`: it still compiles, and is now the default. Without the flag its servers now refuse first-claim enrolment by aggregators; the devices of its seeds with `managed_by` (`internal/site/site.go:431-436`) register as before. To keep first claim, it needs a flag for `AggregatorFirstClaim`; that belongs to its adoption of this release, in its own PR.
+- ieee20305-interop (`own/go-ieee20305`, go-ieee20305 v0.16.0): runs a server with `InBandRegistration` and no aggregator, on the memory store, and no `Clock`; `Close` takes up to one second more when work is queued. No other change applies.
+- No other repository of the organisation imports the module.
+
+### Correction to v0.16.0
+
+The notes of v0.16.0 said that the status of events is written "at most
+16 at once". That held only for a `Store` that returns when its context
+ends: a write freed its slot after 30 s whether or not the `Store` had
+returned, so with a `Store` that ignores its context more than 16 writes
+could be in it at once. From v0.17.0 a write keeps its slot until the
+`Store` returns (see Breaking).
+
+### Added
+
+- server: `Config.AggregatorFirstClaim`; `Stats.DiscardedStatusWrites`, `Stats.DiscardedNotifications`, `Stats.WithheldNotifications`.
+- schedule: `Scheduler.Drain`.
+- discovery: `BrowseDroppedLogRecords`.
+
+### Deprecated
+
+- server: `Config.AssignedDevicesOnly`, now the default.
+
+### Documentation
+
+- ARCHITECTURE.md (Events; "Application code": the shared goroutines, the clocks, `Options.Conflicts`, `Close`), TESTING.md (the C1 to C12 rows of the tests below; the agent's C12 is no longer n/a: `TestC12NothingConfigured`), API.md, OBSERVABILITY.md (Counters), SECURITY.md (the first-claim warning), LIMITATIONS.md.
+
+### Tests
+
+Each fails on v0.16.0.
+
+| Row | Test | On v0.16.0 |
+|---|---|---|
+| C1 | `TestEventTimerRunsNoApplicationClock` (`Clock`, `EventClock`): events at +10 s and +20 s while a clock read on the timer blocks | "events that started 59m50s and 59m40s ago: Active false, false"; `EventClock.AfterFunc` called |
+| C1, C7 | `TestPollsGoOnWhileOnResponseBlocks`: `Metrics.OnResponse` held on a Response sent again | "0 polls in 10s (PollRate 1s)" |
+| C1 | `TestPollsGoOnWhileTheClockBlocks`: `Config.Clock` held | "1 polls in 10s (PollRate 1s)" |
+| C1, C2 | `TestConflictsRunsWithNoLockHeld` (Blocks, Reenters) | `Stats`, `Events` and `Cancel` do not return while `Conflicts` blocks; a `Conflicts` that calls `Events` deadlocks |
+| C2, C7 | `TestConflictsAskedAgainAfterAConcurrentChange`: a `Conflicts` that upserts another event | the `Upsert` does not return |
+| C4 | `TestConflictsThenClosed`: a `Conflicts` that closes the `Scheduler` | the `UpsertAll` does not return |
+| C10 | `TestConflictsThatPanicsEndsOnlyItsUpsert` | the event of the `Upsert` whose `Conflicts` panicked is applied |
+| C5 | `TestConflictsAskedOncePerPair` | "Conflicts called 5 times after the timer, a query, a removal and a cancellation, want 1" |
+| C10 | `TestEventMetricsFailureLogHoldsNoTransition` (Goexit, panic): a `Logger` that blocks on the failure record | "EventMetrics told of 0 of 5 transitions" |
+| C5, C6 | `TestStatusWritesInTheStoreStayWithinTheirSlots`: a `Store` that ignores its context | "64 status writes in the Store at once after 2m0s, of at most 16" |
+| C11 | `TestCloseCountsTheEventTransitionsItDiscards` (server) | "Close discarded 10 transitions queued for EventMetrics and counted 0" |
+| C11 | `TestCloseDrainsStatusWritesAndEventMetrics` | "EventMetrics told of 0 of 10 transitions"; the events are not Active |
+| C11 | `TestCloseCountsTheTransitionsItDiscards` (agent) | "Close discarded 2 transitions … and counted 0"; "DroppedObservations went up by 0, want 1" |
+| C11 | `TestCloseDrainsTheQueuedTransitions` (agent) | "1 of 3 transitions handled"; "0 Responses posted, want 3" |
+| C11 | `TestCloseCountsTheTransitionsItDiscards` (schedule) | "Close discarded 2 of 3 Received transitions and counted 0 (Stats.Dropped)" |
+| C9 | `TestEventsOfTheStoreAreScheduledAtStart`: a new server over the store of the last | the scheduler of the new server knows no event; the event is not Active after 1m |
+| C1, C5 | `TestNoNotificationsToADeviceWithNoRecord`: two devices with no record of one party, a listener that never answers, and a recorded device | "1 deliveries held and 2 made, want none held and the one of the recorded device" |
+| — | `TestAnAggregatorRegistersOnlyItsAssignedDevicesByDefault` | "an aggregator registers an LFDI the server was not given: 201, want 403" |
+| C1, C8, C11 | `TestBrowseLoggerThatBlocksHoldsNoBrowsing` | "21 of 40 responses not read while the Logger blocks"; the channel is not closed after the context ended |
+| — | `TestRuntimeCleanupsAreNotLeaks` (`internal/leakcheck`): a goroutine of the runtime that runs a cleanup | reported as a leak |
+
+---
+
 ## v0.16.0
 
 **Date:** 2026-12-05
