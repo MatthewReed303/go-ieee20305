@@ -328,6 +328,15 @@ func (l *entries) Errorf(format string, args ...any) {
 // with its value and a stack that names the test's function.
 func (l *entries) reported(t *testing.T, name string) {
 	t.Helper()
+	// The agent logs on its observation goroutine: wait for the entry.
+	for deadline := time.Now().Add(within); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		l.mu.Lock()
+		n := len(l.errors)
+		l.mu.Unlock()
+		if n > 0 {
+			break
+		}
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if len(l.errors) != 1 || !strings.HasPrefix(l.errors[0], name+" did not return normally: ended by the test\n") ||

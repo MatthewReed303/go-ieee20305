@@ -6,6 +6,84 @@ ends it, is the release's notes. Before v1.0.0 a minor release may change the
 API. From v0.5.0 the nested module tlsccm is released on its own, with its
 notes in [tlsccm/RELEASE.md](tlsccm/RELEASE.md).
 
+## v0.15.0
+
+**Date:** 2026-12-05
+**Previous release:** v0.14.0
+
+### Summary
+
+Application code no longer runs on the goroutines that do the library's
+protocol work, in four places. A `schedule.Scheduler` calls its `Clock`
+with no lock held. An agent runs `OnAssignments`, `OnFile` and
+`OnDefaultDERControl` on a delivery goroutine and waits for each at most
+10 s, and runs its `Logger` and `Metrics.OnPoll` on an observation
+goroutine with a bounded queue. A `client.NotificationHandler` answers a
+notification of a subscription that is being handled with 503 at once
+instead of holding it. A `discovery` advertisement calls its `Logger` on
+a goroutine of its own, so that a blocked `Logger` holds no answer.
+
+This is follow-up work on CONC-R01 and CONC-R02 (otfabric/engineering
+policy 1.8) for this repository. Five API additions; the behaviour
+changes are listed under Breaking.
+
+### Breaking
+
+gorelease against v0.14.0 reports five compatible additions and no incompatible change. Five behaviours change:
+
+- schedule: **the `Scheduler` calls `Clock.Now`, `AfterFunc` and the timer's `Stop` with no lock held, and `Close` calls no method of the `Clock`.**
+  - Before: the `Scheduler` called them with its lock held. A `Clock` that blocked held every method of the `Scheduler`, and one that called the `Scheduler` deadlocked.
+  - Now: a `Clock` may call the `Scheduler`. A blocked `Now` or `AfterFunc` holds only the call that made it. `Close` stops only a timer of the standard library (`*time.Timer`); the timer of another `Clock` is left to fire, and its call finds the `Scheduler` closed and changes nothing. Two reads of the clock that race are put in order: a read that a later read overtook counts as the later one.
+  - Who notices: a `Clock` that counts on the `Scheduler`'s lock, or that expects `Close` to stop its timers. The fake clocks of the tests of this repository needed no change but one count.
+- agent: **`OnAssignments`, `OnFile` and `OnDefaultDERControl` run on the agent's delivery goroutine, one call at a time, with a context that ends when the agent is closed.**
+  - A poll hands its call over and waits up to 10 s for its result; its error fails the poll as before. One that has not returned by then is logged at Warn level and goes on, and the poll goes on without it. Its later error is logged. The polls that come while it runs leave it the latest value: assignments and the default control are coalesced, Files are queued by href, each delivered once.
+  - Before: they ran on the goroutine of `Start` or `Run`, with its context, and a call that blocked stopped the polls.
+  - Who notices: code that reads the context of `Run` in these callbacks, or that counts on a poll never going on without them.
+- agent: **the `Logger` and `Metrics.OnPoll` run on the agent's observation goroutine, in order, from a queue of 64; a record or a call that finds it full is dropped and counted (`Agent.DroppedObservations`).**
+  - Before: they ran on the goroutine that logged or polled, which waited for them.
+  - What may still run after `Close` or `Run` returns: the records and calls queued by then. `AbandonedCallbacks` counts the goroutine until it ends.
+  - Who notices: code that expects a record or an `OnPoll` call before the call that made it returns, or none after `Run` returns.
+- client: **a notification of a subscription whose previous notification is still being handled is answered 503 with `Retry-After: 1` at once** (`NotificationBusy`, counted by `NotificationHandler.BusyAnswers`). The server retries it.
+  - Before: it waited for its turn for as long as its request lasted, then got 503 (`NotificationEnded`). A `handle` function that posted to its own handler waited for its own request's context.
+  - Who notices: a server, or a test, that sends notifications of one subscription at the same time and expects them all to be taken without a retry.
+- discovery: **an advertisement calls its `Logger` on a goroutine of its own, from a queue of 16; a record that finds it full is dropped and counted (`Advertisement.DroppedLogRecords`). A packet the transport did not write is counted (`Advertisement.WriteErrors`) and logged with the count so far, one record at a time.**
+  - Before: the goroutines that read queries and write packets called the `Logger`, and a `Logger` that blocked held the answers. Each failed packet was logged.
+  - Who notices: code that counts the warnings of failed writes; read `WriteErrors` instead.
+
+Consumers in the organisation:
+
+- ieee20305ctl (go-ieee20305 v0.14.0, `cmd/client`): sets `OnAssignments`, `OnDefaultDERControl`, `Metrics.OnPoll` and a `Logger`, all quick and writing to a locked writer, and reads no context in them. Its `poll`, `poll_failed` and `start_failed` records now come from the observation goroutine: a record of the last poll can follow the return of `Run`. If its output must be complete when the command ends, wait after `Close` until `AbandonedCallbacks` is 0. It serves the agent's `NotificationHandler`: a server that sends two notifications of one subscription at once gets 503 for the second and retries.
+- ieee20305-interop (`own/go-ieee20305`, go-ieee20305 v0.9.1): uses `client.NewNotificationHandler`; no change until it moves to this release, then the busy answer applies to its notification scenarios.
+- No other repository of the organisation imports the module.
+
+### Added
+
+- agent: `Agent.DroppedObservations`.
+- client: `NotificationBusy`, `NotificationHandler.BusyAnswers`.
+- discovery: `Advertisement.WriteErrors`, `Advertisement.DroppedLogRecords`.
+
+### Documentation
+
+- API.md (Concurrency, agent, client, discovery), ARCHITECTURE.md ("Application code": the `Logger` and `Clock`, the poll callbacks of the agent, `Metrics.OnPoll`, the `NotificationHandler`), OBSERVABILITY.md (Callbacks, Counters), TESTING.md (C1, C7, C8, C10 and C11 of `agent`; C1 of `client`; C8 and C10 of `discovery`; `schedule`), and the docs of `schedule.Clock`, `agent.Config`, `agent.Metrics`, `client.NotificationHandler` and `discovery.AdvertiseOptions.Logger`.
+
+### Tests
+
+Each of these fails on v0.14.0: the call does not return, or the polls or answers stop.
+
+| Row | Test | On v0.14.0 |
+|---|---|---|
+| C1 (schedule) | `TestC01BlockingClockHoldsOnlyItsCall`: a `Now` or `AfterFunc` that blocks holds no other call | the other calls do not return |
+| C2 (schedule) | `TestC02ReentrantClock`: `Now`, `AfterFunc` and `Stop` call the `Scheduler` | deadlock |
+| C11 (schedule) | `TestC11CloseWithABlockedClock` | `Close` does not return |
+| C11 (agent) | `TestC11CloseWithAHeldClock`: `Close` and `Events` return while a clock read is held | they do not return |
+| C1 (agent) | `TestC01HeldPollCallbackDoesNotStopPolling`: each of `OnAssignments`, `OnFile`, `OnDefaultDERControl`, `Metrics.OnPoll` and the `Logger` held, the polls go on | the polls stop |
+| C1 (client) | `TestC01BusySubscriptionAnswers503AtOnce`; `TestHandleMayPostToItsOwnHandler` | the second notification waits for its request to end |
+| C8 (discovery) | `TestC08BlockedLoggerHoldsNoAnswer` | no answer is written while the `Logger` blocks |
+
+Also new: `TestNowOrdersRacingReads` (schedule); `TestC08BlockedLoggerDropsAndCounts` (C8: records beyond 64 are dropped and counted), `TestLoggerGoexitIsReported`, `TestPollCallbackGoexit`, `TestLateErrorIsLoggedAndClosedDelivers`, `TestQueuedFileNoLongerListed` (agent); `TestLoggerGoexitIsReported` (discovery); and the tests of the bounded queue they share (`internal/lane`).
+
+---
+
 ## v0.14.0
 
 **Date:** 2026-12-04

@@ -463,7 +463,7 @@ type NotificationHandler struct {
 
 NotificationHandler is the http.Handler of the notifications a server posts to a device: serve it over TLS that verifies the server's certificate (security.ServerTLSConfig with the CAs of the server).
 
-The server may send a notification more than once; the handler passes on a notification only when its content differs from the previous one of the same subscription. The notifications of a subscription are handled one at a time: a notification that comes while handle runs for another of the same subscription waits for its turn for as long as its request lasts, and is answered 503 (NotificationEnded) when its request ends first. The handler holds none of its locks while handle runs, so handle may post a notification to the handler itself. It is safe for concurrent use.
+The server may send a notification more than once; the handler passes on a notification only when its content differs from the previous one of the same subscription. The notifications of a subscription are handled one at a time: a notification that comes while handle runs for another of the same subscription is answered 503 with Retry-After at once (NotificationBusy, counted by BusyAnswers), so that no request waits for handle, and the server sends it again. The handler holds none of its locks while handle runs, so handle may post a notification to the handler itself: that one is answered 503. Before v0.15.0 such a notification waited for its turn for as long as its request lasted. It is safe for concurrent use.
 
 #### func NewNotificationHandler
 
@@ -472,6 +472,14 @@ func NewNotificationHandler(handle func(ctx context.Context, n *ieee20305.Notifi
 ```
 
 NewNotificationHandler returns a NotificationHandler that passes the notifications to handle: an error of handle answers 500, so that the server sends again.
+
+#### func (NotificationHandler) BusyAnswers
+
+```go
+func (h *NotificationHandler) BusyAnswers() uint64
+```
+
+BusyAnswers returns the notifications answered 503 because another of their subscription was being handled (NotificationBusy). Since v0.15.0.
 
 #### func (NotificationHandler) ServeHTTP
 
@@ -499,9 +507,9 @@ const (
 	NotificationDuplicate
 	// NotificationRefused: Authorize refused it (403).
 	NotificationRefused
-	// NotificationEnded: Authorize allowed it after the request ended, or
-	// the request ended while it waited for another notification of its
-	// subscription to be handled (503): not passed on.
+	// NotificationEnded: Authorize allowed it after the request ended
+	// (503): not passed on. Before v0.15.0 also a request that ended while
+	// it waited for another notification of its subscription to be handled.
 	NotificationEnded
 	// NotificationMethodNotAllowed: not a POST (405).
 	NotificationMethodNotAllowed
@@ -519,6 +527,10 @@ const (
 	// return normally (a panic or runtime.Goexit), and the handler wrote
 	// no answer; net/http closes the connection. Status is 0.
 	NotificationNotAnswered
+	// NotificationBusy: another notification of its subscription was being
+	// handled, so it was answered 503 with Retry-After at once, not passed
+	// on; the server sends it again. Since v0.15.0.
+	NotificationBusy
 )
 ```
 

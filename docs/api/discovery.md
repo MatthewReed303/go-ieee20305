@@ -111,7 +111,12 @@ type AdvertiseOptions struct {
 	// when it is closed.
 	Transport PacketTransport
 	// Logger receives the advertisement's log (see ieee20305.Logger), such
-	// as answers that cannot be sent; none when nil.
+	// as answers that cannot be sent; none when nil. It runs on a goroutine
+	// of its own, never on the goroutines that read queries or write
+	// packets: records wait for it in a queue of logQueue (16), and one
+	// that finds the queue full is dropped and counted
+	// (DroppedLogRecords). Since v0.15.0; before, those goroutines called
+	// it.
 	Logger ieee20305.Logger
 }
 ```
@@ -131,6 +136,11 @@ type Advertisement struct {
 	// announcement is the announcement of the records, encoded.
 
 	// the goodbyes for the sender, or nil
+
+	// logs runs the Logger. writeErrors counts the packets the transport
+	// failed to write; failLogged is set while a record of a failure
+	// waits for the Logger, so that failures are logged at the pace of
+	// the Logger.
 
 	// The sender writes every packet after the first announcement
 	// (sender). byeSent is closed once the goodbyes were written, or
@@ -182,6 +192,14 @@ func (a *Advertisement) DroppedAnswers() uint64
 
 DroppedAnswers returns the answers to queries that were dropped because answerQueue (32) answers already waited for the transport. Since v0.13.0.
 
+#### func (Advertisement) DroppedLogRecords
+
+```go
+func (a *Advertisement) DroppedLogRecords() uint64
+```
+
+DroppedLogRecords returns the log records dropped because logQueue (16) records already waited for the Logger. Since v0.15.0.
+
 #### func (Advertisement) Service
 
 ```go
@@ -189,6 +207,14 @@ func (a *Advertisement) Service() Service
 ```
 
 Service returns the service as advertised, with its defaults filled in.
+
+#### func (Advertisement) WriteErrors
+
+```go
+func (a *Advertisement) WriteErrors() uint64
+```
+
+WriteErrors returns the packets (answers, announcements) the transport failed to write. Since v0.15.0.
 
 ### type BrowseOptions
 

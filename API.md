@@ -188,7 +188,8 @@ type NotificationConfig struct {
 	OnNotification   func(NotificationReport) // each request answered
 }
 type NotificationReport struct { RemoteAddr, Subscription string; Status int; Outcome NotificationOutcome; Err error }
-type NotificationOutcome int // NotificationTaken, NotificationDuplicate, NotificationRefused, ..., NotificationNotAnswered
+type NotificationOutcome int // NotificationTaken, NotificationDuplicate, NotificationRefused, ..., NotificationNotAnswered, NotificationBusy
+func (h *NotificationHandler) BusyAnswers() uint64 // notifications answered 503 because another of their subscription was being handled
 ```
 
 The handler passes on a notification only when its content is new, and
@@ -212,6 +213,7 @@ func (a *Agent) Run(ctx context.Context) error   // register, then poll until ct
 func (a *Agent) Start(ctx context.Context) error // only register: DeviceCapability, time, EndDevice, PIN, FSAs
 func (a *Agent) Close()                          // ends Run (ErrClosed); does not wait for application code; may be called twice, at once, and from a handler
 func (a *Agent) AbandonedCallbacks() int         // after Close: the agent's goroutines still in application code (a handler, Readings)
+func (a *Agent) DroppedObservations() uint64     // log records and Metrics.OnPoll calls dropped while 64 waited
 ```
 
 ### Config
@@ -399,8 +401,10 @@ is the URL of its DeviceCapability. `ErrNoDcap` matches `ErrProtocol`.
 
 `Advertisement.Close` waits for the goodbyes 1 s at most (then an error
 matching `ErrTimeout`); `Advertisement.AbandonedCallbacks` counts a
-`WritePacket` it did not wait for, and `Advertisement.DroppedAnswers` the
-answers dropped while 32 waited for the transport.
+`WritePacket` it did not wait for or a `Logger` call, `Advertisement.DroppedAnswers` the
+answers dropped while 32 waited for the transport, `Advertisement.WriteErrors`
+the packets the transport did not write, and `Advertisement.DroppedLogRecords`
+the log records dropped while 16 waited for the `Logger`.
 
 ## Packages `csipaus`, `csipaus/csipserver`, `csipaus/csipclient`
 
@@ -441,8 +445,15 @@ See [tlsccm/README.md](tlsccm/README.md).
 - An `agent.Agent` runs its own goroutines; its methods may be called from
   any goroutine. Its handlers (`OnDERControl`, …) are called from the agent's
   goroutines: make them safe for concurrent use, and return quickly.
-- `Logger` and `Metrics` implementations are called synchronously from many
-  goroutines: they must be safe for concurrent use and must not block.
+- `Logger` and `Metrics` implementations are called from many goroutines:
+  they must be safe for concurrent use and must not block. An agent calls
+  its `Logger` and `Metrics.OnPoll`, and an advertisement its `Logger`, on
+  a goroutine of their own, and drops and counts what finds the queue full
+  (`Agent.DroppedObservations`, `Advertisement.DroppedLogRecords`).
+- An agent calls `OnAssignments`, `OnFile` and `OnDefaultDERControl` on its
+  delivery goroutine; a poll waits up to 10 s for each.
+- A `schedule.Scheduler` calls its `Clock` with no lock held, and its
+  `Close` calls no method of the `Clock`.
 - A `server.Store` must be safe for concurrent use. The server holds, during a call,
   the domain of the change it makes (a device's registration, a list, a
   device's mirrors, a budget, an event's resource) and no other; a change

@@ -146,28 +146,39 @@ mutex run on real time, with bounded waits for the failure only.
 
 | Row | `server` | `agent` | `client` (`NotificationHandler`) |
 |---|---|---|---|
-| C1 A callback blocks | `TestCloseAbandonsHeldApplicationCode` (each of `NotificationClient`, `NotificationURIAllowed(Context)`, `NotificationRetry`, `NotificationMetrics`, a `Get` hook, the `Authorizer`, the `Store` and the `Logger` on a worker, the `Store` on the writer, `EventMetrics`); `TestABlockedEventMetricsHoldsNoStatusWrite`; `TestAuthorizer_BlockingHoldsItsRequest`; `TestNotificationShareOfOwner`; `TestAHeldStoreHoldsOneDevice` (a `Store` that holds one device's registration holds no other device) | `TestCloseAbandonsAHeldHandler` (a handler, `Metrics.OnEvent`), `TestRunDoesNotWaitForHeldReadings`, `TestSlowHandler` | `TestNotificationWaitsForItsTurnWithinItsRequest` |
+| C1 A callback blocks | `TestCloseAbandonsHeldApplicationCode` (each of `NotificationClient`, `NotificationURIAllowed(Context)`, `NotificationRetry`, `NotificationMetrics`, a `Get` hook, the `Authorizer`, the `Store` and the `Logger` on a worker, the `Store` on the writer, `EventMetrics`); `TestABlockedEventMetricsHoldsNoStatusWrite`; `TestAuthorizer_BlockingHoldsItsRequest`; `TestNotificationShareOfOwner`; `TestAHeldStoreHoldsOneDevice` (a `Store` that holds one device's registration holds no other device) | `TestCloseAbandonsAHeldHandler` (a handler, `Metrics.OnEvent`), `TestRunDoesNotWaitForHeldReadings`, `TestSlowHandler`, `TestC01HeldPollCallbackDoesNotStopPolling` (each of `OnAssignments`, `OnFile`, `OnDefaultDERControl`, `Metrics.OnPoll`, the `Logger`: the polls go on) | `TestC01BusySubscriptionAnswers503AtOnce` |
 | C2 Same-API reentrancy | `TestApplicationCodeMayCallTheServer` (a hook on a request and on a worker, `NotificationMetrics`, `EventMetrics` read and change the store through `Admin`); `TestAStoreThatCallsAdminWithItsContext` (a `Store` that calls `Admin` for its own device or resource: `ErrConflict` at once) | `TestHandlerCallsAgent` | `TestHandleMayPostToItsOwnHandler` |
 | C3 Cross-API reentrancy | `TestApplicationCodeMayCallTheServer` (`Stats`, `AbandonedCallbacks`); `TestAStoreThatCallsAdminWithItsContext` (a domain before its own: `ErrConflict`; one after it: done), `TestReservationOrder` | `TestCloseFromHandler` | n/a: the handler has no other API |
 | C4 Close from a callback | `TestCloseFromApplicationCodeOfTheServer` (each callback of C1, directly and from a goroutine it waits for), `TestServerCloseFromMetrics` | `TestCloseFromAHandlerDoesNotWaitForIt`, `TestCloseFromHandler` | n/a: no Close |
 | C5 Every reservation occupied | `TestNotificationShareOfOwner`, `TestNotificationEightOwnersFillTheWorkers`, `TestNotificationSlotWaitBounded`; `TestEveryChangeWaitsWithinItsContext` (each domain held: its changes fail at the end of their context, 503); `TestRegistrationsInProgressCount` | `TestSlowHandler` (a function set's bounded queue) | n/a: no reservation; each notification is its own request |
 | C6 Repeated timeouts | `TestNotificationSlotWaitBounded`; `TestHeldStatusWritesWaitOnePerEvent` (status writes wait as one per event); `TestConflictingChangesWaitWithinTheirContexts` (three rounds of 30: no goroutine or waiter left) | `TestSlowHandler` | n/a: no executor |
-| C7 A late result | `TestAuthorizer_LateDecision`, `TestFlowPolicyAnswerAfterTheRequestEnded`, `TestAcquireAfterClose`, `TestCloseAbandonsHeldApplicationCode` (no change after `Close`) | `TestCloseAbandonsAHeldHandler` (no Response after `Close`) | `TestNotificationAuthorizeFailures` |
-| C8 An observer blocks or fails | `TestABlockedEventMetricsHoldsNoStatusWrite`, `TestOnResponsePanics`, `TestServerMetricsDoNotReturnNormally` | `TestMetricsDoNotReturnNormally` | `TestNotificationReports` |
+| C7 A late result | `TestAuthorizer_LateDecision`, `TestFlowPolicyAnswerAfterTheRequestEnded`, `TestAcquireAfterClose`, `TestCloseAbandonsHeldApplicationCode` (no change after `Close`) | `TestCloseAbandonsAHeldHandler` (no Response after `Close`), `TestLateErrorIsLoggedAndClosedDelivers` (a poll callback's error after its wait is logged), `TestQueuedFileNoLongerListed` | `TestNotificationAuthorizeFailures` |
+| C8 An observer blocks or fails | `TestABlockedEventMetricsHoldsNoStatusWrite`, `TestOnResponsePanics`, `TestServerMetricsDoNotReturnNormally` | `TestMetricsDoNotReturnNormally`, `TestC08BlockedLoggerDropsAndCounts` | `TestNotificationReports` |
 | C9 Uncertain persistence | `TestARegistrationThatDidNotFinish` (committed, then failed and not undone: uncertain, 503 while reading back fails, then the one `EndDevice` is kept), `TestARegistrationThatFailedIsUndone`, `TestReconcilingADevice`, `TestDeletionOfAnEndDeviceWhoseDeviceWent`; lists and event statuses are read before each change of them | n/a: no store | n/a: no store |
-| C10 Panic or Goexit | `TestNotifierContainsApplicationPanics`, `TestNotifierGoexitDuringChange`, `TestEventWriterContainsApplicationPanics`, `TestEventWriterGoexit`, `TestEventObserverContainsApplicationCode`, `TestEventMetricsGoexit`, `TestNotificationURIAllowedFails`, `TestAuthorizer_PanicAndGoexit`, `TestAStoreThatDoesNotReturnNormally` (a registration's `Store` panics or calls `runtime.Goexit` after it committed) | `TestHandlerDoesNotReturnNormally`, `TestRunLoopHandlerGoexit`, `TestReadingsDoNotReturnNormally` | `TestNotificationReports` |
-| C11 Shutdown while abandoned | `TestCloseAbandonsHeldApplicationCode` (`AbandonedCallbacks` 1, then 0), `TestServerCloseDoesNotWaitForMetrics`, `TestEventMetricsIsQueuedOutsideApplicationCode`, `TestHostileReceiverAtClose`, `TestNotificationSlotWaitBounded`, `TestAcquireAfterClose`, `TestCloseWithSlowReceiversHeld`, `TestCloseWhileAStoreHoldsARegistration` | `TestCloseAbandonsAHeldHandler`, `TestRunDoesNotWaitForHeldReadings`, `TestRunEndsTheMeteringWhileItSleeps`, `TestCloseDoesNotWaitForHandler` | n/a: no Close |
+| C10 Panic or Goexit | `TestNotifierContainsApplicationPanics`, `TestNotifierGoexitDuringChange`, `TestEventWriterContainsApplicationPanics`, `TestEventWriterGoexit`, `TestEventObserverContainsApplicationCode`, `TestEventMetricsGoexit`, `TestNotificationURIAllowedFails`, `TestAuthorizer_PanicAndGoexit`, `TestAStoreThatDoesNotReturnNormally` (a registration's `Store` panics or calls `runtime.Goexit` after it committed) | `TestHandlerDoesNotReturnNormally`, `TestRunLoopHandlerGoexit`, `TestReadingsDoNotReturnNormally`, `TestPollCallbackGoexit`, `TestLoggerGoexitIsReported` | `TestNotificationReports` |
+| C11 Shutdown while abandoned | `TestCloseAbandonsHeldApplicationCode` (`AbandonedCallbacks` 1, then 0), `TestServerCloseDoesNotWaitForMetrics`, `TestEventMetricsIsQueuedOutsideApplicationCode`, `TestHostileReceiverAtClose`, `TestNotificationSlotWaitBounded`, `TestAcquireAfterClose`, `TestCloseWithSlowReceiversHeld`, `TestCloseWhileAStoreHoldsARegistration` | `TestCloseAbandonsAHeldHandler`, `TestRunDoesNotWaitForHeldReadings`, `TestRunEndsTheMeteringWhileItSleeps`, `TestCloseDoesNotWaitForHandler`, `TestC11CloseWithAHeldClock` | n/a: no Close |
 | C12 Nothing configured | `TestServeHTTP_AllocationBudgetUnset` | n/a: the agent needs its handlers | `TestNotificationHandler_AllocationBudgetUnset` |
 
-`discovery` (the `PacketTransport` of an advertisement and of browsing):
-C1 `TestAHeldWriteHoldsNoQuery`, `TestBrowseWithAHeldTransport`, C4
-`TestCloseFromWritePacket`, C10 `TestAFailingWritePacket`,
-`TestATransportCloseThatFails`, C11 `TestCloseWithAHeldWriteIsBounded`,
+`discovery` (the `PacketTransport` of an advertisement and of browsing,
+and the advertisement's `Logger`): C1 `TestAHeldWriteHoldsNoQuery`,
+`TestBrowseWithAHeldTransport`, C4 `TestCloseFromWritePacket`, C8
+`TestC08BlockedLoggerHoldsNoAnswer` (a `Logger` that blocks holds no
+answer; records beyond 16 are dropped and counted), C10
+`TestAFailingWritePacket`, `TestATransportCloseThatFails`,
+`TestLoggerGoexitIsReported`, C11 `TestCloseWithAHeldWriteIsBounded`,
 `TestCloseWithAHeldTransport` (`ReadPacket`, `Close`),
 `TestBrowseWithAHeldTransport` (`ReadPacket`, `WritePacket`); C2, C3, C5
-to C9 and C12 are n/a: the transport has no API of the advertisement to
-call but `Close`, no reservation, no late result, no observer, no store,
-and nothing optional.
+to C7, C9 and C12 are n/a: the transport has no API of the advertisement
+to call but `Close`, no reservation, no late result, no store, and
+nothing optional.
+
+`schedule` (a `Scheduler`'s `Clock`): C1
+`TestC01BlockingClockHoldsOnlyItsCall` (a `Now` or `AfterFunc` that blocks
+holds no other call), C2 `TestC02ReentrantClock` (`Now`, `AfterFunc` and
+`Stop` that call the `Scheduler`), C11 `TestC11CloseWithABlockedClock`
+(`Close` calls no method of the clock), and `TestNowOrdersRacingReads`;
+the other rows are n/a: a clock has no reservation, result or store, and
+is always configured.
 
 The C11 tests of `server`, `agent`, `discovery` and `tlsccm` also
 compare the goroutines with those before the test (`internal/leakcheck`):

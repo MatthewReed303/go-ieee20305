@@ -298,6 +298,7 @@ func TestSenderEdges(t *testing.T) {
 			t.Error("the failed announcement was not logged")
 		}
 		a.queueAnswer(&dnsmsg.Message{Answers: []dnsmsg.Resource{rec(strings.Repeat("x", 64)+".local", 1, false, &dnsmsg.PTR{Target: "y.local"})}}, netip.AddrPort{})
+		synctest.Wait() // the Logger runs on a goroutine of its own
 		if !log.has("answering") {
 			t.Error("an answer that cannot be encoded was not logged")
 		}
