@@ -5,6 +5,7 @@ package client_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -47,14 +48,15 @@ func statusWithin(t *testing.T, done <-chan int, what string) int {
 	}
 }
 
-// C1. While handle runs for a notification of a subscription, another of
-// the same subscription waits for its turn only as long as its request:
-// once that ends it is answered 503 (NotificationEnded). A notification of
-// another subscription is handled meanwhile.
-func TestNotificationWaitsForItsTurnWithinItsRequest(t *testing.T) {
+// C1, C5. While handle runs for a notification of a subscription, another
+// of the same subscription is answered 503 with Retry-After at once, with a
+// request that has no deadline, and counted (NotificationBusy,
+// BusyAnswers); before v0.15.0 it waited for its turn for as long as its
+// request lasted. A notification of another subscription is handled
+// meanwhile, and the subscription takes notifications again afterwards.
+func TestC01BusySubscriptionAnswers503AtOnce(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
-	var outcomes []client.NotificationOutcome
-	reports := make(chan client.NotificationReport, 8)
+	reports := make(chan client.NotificationReport, 64)
 	h, err := client.NewNotificationHandler(func(_ context.Context, n *ieee20305.Notification) error {
 		if n.SubscriptionURI == "/edev/1/sub/1" && n.Resource.Value.(*ieee20305.DERProgram).Primacy == 1 {
 			close(entered)
@@ -67,46 +69,67 @@ func TestNotificationWaitsForItsTurnWithinItsRequest(t *testing.T) {
 	}
 	first := postTo(context.Background(), h, notification(t, "/edev/1/sub/1", 1, 1))
 	<-entered
-	ctx, cancel := context.WithCancel(context.Background())
-	waiting := postTo(ctx, h, notification(t, "/edev/1/sub/1", 2, 2))
+	const busy = 20
+	for i := range busy {
+		r := httptest.NewRequest(http.MethodPost, "/ntfy", bytes.NewReader(notification(t, "/edev/1/sub/1", ieee20305.PrimacyType(2+i), ieee20305.TimeType(2+i))))
+		r.Header.Set("Content-Type", client.MediaType)
+		w := httptest.NewRecorder()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			h.ServeHTTP(w, r)
+		}()
+		select {
+		case <-done:
+		case <-time.After(within):
+			close(release)
+			t.Fatalf("notification %d of the busy subscription waits for its turn", i)
+		}
+		if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") == "" {
+			t.Errorf("notification %d of the busy subscription: %d, Retry-After %q; want 503 with Retry-After", i, w.Code, w.Header().Get("Retry-After"))
+		}
+	}
 	other := postTo(context.Background(), h, notification(t, "/edev/1/sub/2", 1, 1))
 	if code := statusWithin(t, other, "a notification of another subscription"); code != http.StatusCreated {
 		t.Errorf("another subscription: %d, want 201", code)
 	}
-	cancel()
-	code := statusWithin(t, waiting, "a notification whose request ended while it waited for its turn")
 	close(release)
-	if code != http.StatusServiceUnavailable {
-		t.Errorf("the waiting notification: %d, want 503", code)
-	}
 	if code := statusWithin(t, first, "the first notification"); code != http.StatusCreated {
 		t.Errorf("the first notification: %d, want 201", code)
 	}
-	for range 3 {
-		outcomes = append(outcomes, (<-reports).Outcome)
+	if n := h.BusyAnswers(); n != busy {
+		t.Errorf("BusyAnswers = %d, want %d", n, busy)
 	}
-	ended := 0
-	for _, o := range outcomes {
-		if o == client.NotificationEnded {
-			ended++
+	got := 0
+	for range busy + 2 {
+		r := <-reports
+		if r.Outcome == client.NotificationBusy {
+			got++
+			if !errors.Is(r.Err, ieee20305.ErrUnavailable) || r.Status != http.StatusServiceUnavailable {
+				t.Errorf("busy report: %+v", r)
+			}
 		}
 	}
-	if ended != 1 {
-		t.Errorf("outcomes %v, want one NotificationEnded", outcomes)
+	if got != busy {
+		t.Errorf("%d NotificationBusy reports, want %d", got, busy)
+	}
+	if code := statusWithin(t, postTo(context.Background(), h, notification(t, "/edev/1/sub/1", 99, 99)), "the next notification"); code != http.StatusCreated {
+		t.Errorf("next: %d, want 201", code)
+	}
+	if s := client.NotificationBusy.String(); s != "busy" {
+		t.Errorf("NotificationBusy.String() = %q", s)
 	}
 }
 
 // C2. handle may post a notification of its own subscription to the
-// handler: that one waits for its turn within its request, and does not
-// hold the handler for good.
+// handler: that one is answered 503 at once, even with a request that
+// never ends, and does not hold the handler.
 func TestHandleMayPostToItsOwnHandler(t *testing.T) {
 	var h *client.NotificationHandler
 	inner := make(chan int, 1)
 	h, err := client.NewNotificationHandler(func(ctx context.Context, n *ieee20305.Notification) error {
 		if n.Resource.Value.(*ieee20305.DERProgram).Primacy == 1 {
-			ictx, cancel := context.WithCancel(ctx)
-			cancel() // its request ends at once: it does not get the turn
-			inner <- <-postTo(ictx, h, notification(t, n.SubscriptionURI, 2, 2))
+			inner <- <-postTo(context.Background(), h, notification(t, n.SubscriptionURI, 2, 2))
 		}
 		return nil
 	}, client.NotificationConfig{})

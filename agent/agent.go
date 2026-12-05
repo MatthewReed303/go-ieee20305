@@ -13,6 +13,8 @@ import (
 	ieee20305 "github.com/otfabric/go-ieee20305"
 	"github.com/otfabric/go-ieee20305/client"
 	"github.com/otfabric/go-ieee20305/internal/callback"
+	"github.com/otfabric/go-ieee20305/internal/clocks"
+	"github.com/otfabric/go-ieee20305/internal/lane"
 	"github.com/otfabric/go-ieee20305/internal/track"
 	"github.com/otfabric/go-ieee20305/schedule"
 )
@@ -24,24 +26,30 @@ var ErrNotStarted = errors.New("agent: not started")
 // Config configures an Agent.
 //
 // The functions of the application in it are called on these goroutines:
-// OnAssignments, OnFile and OnDefaultDERControl on that of Start or Run,
-// during a poll; the handler of the events of a function set on a goroutine
-// of the agent, one per function set, one transition at a time; Readings on
-// another goroutine of Run. The agent waits for each: the poll for those it
-// calls during a poll, the next transition and the Responses of a function
-// set for its handler, the next post of readings for Readings. Close does
-// not wait for a handler or Readings, nor Run for Readings (see Close and
-// AbandonedCallbacks). Those of a poll, and Readings, get the context of
-// Start or of Run, which also ends when the agent is closed; a handler of
-// events gets one that ends when the agent is closed. They may call the
-// methods of the Agent, Close included (see Close). One that does not
-// return normally is stopped there: the agent logs that at Error level
-// with the stack, and goes on as if the function had returned an error.
-// A handler of events that calls runtime.Goexit ends the goroutine that
-// calls it: the agent answers its transition as after an error, logs it,
-// and calls the handler of the next transition on a new goroutine. A
-// function of a poll that calls runtime.Goexit ends the goroutine of Start
-// or Run, which the agent logs; Run's deferred Close still runs.
+// OnAssignments, OnFile and OnDefaultDERControl on the agent's delivery
+// goroutine, one call at a time; the Logger, Metrics.OnPoll and
+// Metrics.OnResponse on the agent's observation goroutine; the handler of the events of a function
+// set on a goroutine of the agent, one per function set, one transition at
+// a time; Readings on another goroutine of Run. No poll and no function
+// set runs them. A poll waits up to 10 s for the OnAssignments, OnFile or
+// OnDefaultDERControl it hands over, and takes its error; one that has not
+// returned by then is logged, goes on, and its later error is logged; the
+// polls meanwhile leave it the latest value. The Logger, Metrics.OnPoll
+// and Metrics.OnResponse are not waited for: beyond 64 waiting, records and calls are dropped and
+// counted (DroppedObservations). The next transition and the Responses of
+// a function set wait for its handler, the next post of readings for
+// Readings. Close does not wait for any of them (see Close and
+// AbandonedCallbacks). The functions of a poll and the handlers of events
+// get a context that ends when the agent is closed; Readings that of Run.
+// They may call the methods of the Agent, Close included (see Close). One
+// that does not return normally is stopped there: the agent logs that at
+// Error level with the stack, and goes on as if the function had returned
+// an error. A handler of events or a function of a poll that calls
+// runtime.Goexit ends the goroutine that calls it: the agent logs it, goes
+// on as after an error, and calls the next on a new goroutine.
+//
+// Before v0.15.0 the functions of a poll, the Logger and Metrics.OnPoll
+// ran on the goroutine of Start or Run, which waited for them.
 type Config struct {
 	// Client talks to the server, with the certificate of the device.
 	// Required.
@@ -133,6 +141,16 @@ type Config struct {
 	OnDefaultDERControl func(ctx context.Context, d any) error
 	// Clock is the clock of the events: the local clock corrected to the
 	// server's when nil.
+	//
+	// The agent reads its Now in New, and after that once per poll on a
+	// goroutine of its own, which no poll waits for: a reading that has
+	// not returned when the next is due leaves that one out. Between two
+	// readings the agent keeps the time of its events by the operating
+	// system's clock, corrected by the last reading, with timers of the
+	// operating system: its AfterFunc is not called. Before v0.17.0 the
+	// scheduling of the events called Now and AfterFunc on Run's
+	// goroutine, and on their timers, and the polls stopped while a call
+	// blocked.
 	Clock schedule.Clock
 	// Seed seeds the randomization of the events: the SFDI when zero.
 	Seed uint64
@@ -158,8 +176,12 @@ type Agent struct {
 	c   *client.Client
 	log ieee20305.Logger
 
-	clock schedule.Clock
-	loops [functionSets]*eventLoop
+	// clock is the clock of the events: offsetClock, or eventTime, which
+	// follows Config.Clock as clockReads reads it.
+	clock      schedule.Clock
+	eventTime  clocks.Offset
+	clockReads *lane.Lane
+	loops      [functionSets]*eventLoop
 	// maxEvents is the bound of Config.MaxEvents: 0 for none.
 	maxEvents int
 	// ctx is the context of the agent's own work (handlers, Responses),
@@ -172,6 +194,13 @@ type Agent struct {
 	lastDefault []byte
 	files       map[string]bool
 	pending     []pendingResponse
+	// What waits for the delivery lane: the latest assignments,
+	// DefaultDERControl and Files not yet seen (by href and mfVer), and
+	// the state of each kind of call (await).
+	nextAssignments                  []*ieee20305.FunctionSetAssignments
+	nextDefault                      any
+	nextFiles                        map[string]*ieee20305.File
+	assignments, defaults, fileCalls delivery
 
 	// watched are the lists the last poll read, which the agent subscribes
 	// to; subs are its subscriptions, by subscribed href.
@@ -183,9 +212,16 @@ type Agent struct {
 	notifyOnce    sync.Once
 	notifyHandler http.Handler
 
-	// goroutines are the agent's own: the event loops and Run's mirror
-	// (see Close).
+	// drainOnce makes the first Close drain the event loops (drainLoops);
+	// the others wait for that.
+	drainOnce sync.Once
+
+	// goroutines are the agent's own: the event loops, the lanes and
+	// Run's mirror (see Close).
 	goroutines track.Goroutines
+	// obs runs the Logger and Metrics.OnPoll and OnResponse, deliveries OnAssignments,
+	// OnFile and OnDefaultDERControl (newLanes).
+	obs, deliveries *lane.Lane
 }
 
 // State is what an agent knows of the server.
@@ -223,9 +259,13 @@ func New(cfg Config) (*Agent, error) {
 	if cfg.Backoff.Max <= 0 {
 		cfg.Backoff.Max = 5 * time.Minute
 	}
-	a := &Agent{cfg: cfg, c: cfg.Client, files: map[string]bool{},
-		subs: map[string]string{}, wake: make(chan struct{}, 1)}
-	a.log = callback.Guard(ieee20305.ComponentLogger(cfg.Logger, "agent"))
+	a := &Agent{cfg: cfg, c: cfg.Client, files: map[string]bool{}, nextFiles: map[string]*ieee20305.File{},
+		assignments: delivery{name: "Config.OnAssignments"}, defaults: delivery{name: "Config.OnDefaultDERControl"},
+		fileCalls: delivery{name: "Config.OnFile"},
+		subs:      map[string]string{}, wake: make(chan struct{}, 1)}
+	inner := callback.Guard(ieee20305.ComponentLogger(cfg.Logger, "agent"))
+	a.newLanes(inner)
+	a.log = lane.Logger(a.obs, inner)
 	if a.cfg.Metrics == nil {
 		a.cfg.Metrics = NopMetrics{}
 	}
@@ -236,9 +276,14 @@ func New(cfg Config) (*Agent, error) {
 	case cfg.MaxEvents > 0:
 		a.maxEvents = cfg.MaxEvents
 	}
-	a.clock = cfg.Clock
-	if a.clock == nil {
-		a.clock = offsetClock{a}
+	a.clock = offsetClock{a}
+	if cfg.Clock != nil {
+		a.eventTime.Set(cfg.Clock.Now())
+		a.clock = &a.eventTime
+		a.clockReads = lane.New(lane.Options{Size: 1, Start: func() lane.Worker { return a.goroutines.Start() },
+			OnGoexit: func() {
+				inner.Errorf("Config.Clock's Now did not return normally (runtime.Goexit): the clock is read again at the next poll")
+			}})
 	}
 	seed := cfg.Seed
 	if seed == 0 {
@@ -250,10 +295,15 @@ func New(cfg Config) (*Agent, error) {
 }
 
 // Close stops the agent: a Run in progress returns an error that matches
-// ieee20305.ErrClosed, and the scheduling of events stops. Close ends the
+// ieee20305.ErrClosed, and the scheduling of events stops. Close first
+// lets the handlers of the events take the transitions already queued for
+// them, for closeDrainWait (1 s) at most, with the agent's context, so
+// that their Responses are posted; the transitions still queued then are
+// discarded and counted (EventStats, Dropped). Close then ends the
 // context of the agent's work, and waits until none of the agent's
 // goroutines runs code of the library, which does not block once the agent
-// is closed. It does not wait for code of the application: a goroutine of
+// is closed. Log records and Metrics calls after that are dropped and
+// counted (DroppedObservations). It does not wait for code of the application: a goroutine of
 // the agent that is in it when Close returns is abandoned, and counted by
 // AbandonedCallbacks until it ends. Run closes the agent when it returns.
 //
@@ -267,12 +317,16 @@ func New(cfg Config) (*Agent, error) {
 // more, polls AbandonedCallbacks after Close.
 //
 // Close may be called more than once, from several goroutines at once, and
-// from code of the application, which it does not wait for. Since v0.12.0
-// Close does not wait for handlers that are running; before, it waited for
-// them, and Run waited for Readings.
+// from code of the application, which it does not wait for beyond
+// closeDrainWait. Since v0.12.0 Close does not wait for handlers that are
+// running; before, it waited for them, and Run waited for Readings. Before
+// v0.17.0 Close discarded the transitions queued for the handlers at once,
+// and counted none.
 func (a *Agent) Close() {
+	a.drainOnce.Do(a.drainLoops)
 	a.cancel()
 	a.closeLoops()
+	a.closeLanes()
 	a.goroutines.WaitLibrary()
 }
 
@@ -409,6 +463,7 @@ func (a *Agent) endDevice(ctx context.Context) (*ieee20305.EndDevice, error) {
 // poll reads the device's FunctionSetAssignments and hands them to
 // OnAssignments.
 func (a *Agent) poll(ctx context.Context) error {
+	a.readClock()
 	ed := a.State().EndDevice
 	var fsas []*ieee20305.FunctionSetAssignments
 	a.mu.Lock()
@@ -431,7 +486,7 @@ func (a *Agent) poll(ctx context.Context) error {
 	a.state.Polls++
 	a.mu.Unlock()
 	if a.cfg.OnAssignments != nil {
-		if err := a.call("Config.OnAssignments", func() error { return a.cfg.OnAssignments(ctx, fsas) }); err != nil {
+		if err := a.deliverAssignments(ctx, fsas); err != nil {
 			return err
 		}
 	}
@@ -544,7 +599,7 @@ func (a *Agent) run(ctx context.Context) error {
 		}
 		start := time.Now()
 		err = a.poll(ctx)
-		a.cfg.Metrics.OnPoll(time.Since(start), err)
+		a.onPoll(time.Since(start), err)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()

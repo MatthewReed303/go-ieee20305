@@ -35,11 +35,14 @@ func (s *Server) createMirror(ctx context.Context, r *Request) (string, error) {
 	if !s.canPost(r.Principal, r.Node) {
 		return "", httpError(http.StatusForbidden, "%s is not the client's", r.Node.Href)
 	}
-	// One mirror per mRID and device: creations in the list are serialized,
-	// and so are the readings of a device.
+	if err := s.fitsPost(r, mup.MirrorMeterReading); err != nil {
+		return "", err
+	}
+	// One mirror per mRID and device: the mirrors and readings of a device
+	// are serialized, and no other device's wait for them.
 	var l later
 	defer l.flush()
-	ctx, h, err := s.res.reserve(ctx, rkey{classList, r.Node.Href}, rkey{classMirror, lfdi})
+	ctx, h, err := s.reserveMirrors(ctx, r, lfdi)
 	if err != nil {
 		return "", err
 	}
@@ -209,9 +212,19 @@ func (s *Server) postMirrorReadings(ctx context.Context, r *Request) (string, er
 	if !s.canChange(r.Principal, r.Node) {
 		return "", httpError(http.StatusForbidden, "%s is not the client's", r.Node.Href)
 	}
+	switch doc := r.Doc.(type) {
+	case *ieee20305.MirrorMeterReading:
+		if err := s.fitsPost(r, []ieee20305.MirrorMeterReading{*doc}); err != nil {
+			return "", err
+		}
+	case *ieee20305.MirrorMeterReadingList:
+		if err := s.fitsPost(r, doc.MirrorMeterReading); err != nil {
+			return "", err
+		}
+	}
 	var l later
 	defer l.flush()
-	ctx, h, err := s.res.reserve(ctx, rkey{classMirror, r.Node.Owner})
+	ctx, h, err := s.reserveMirrors(ctx, r, r.Node.Owner)
 	if err != nil {
 		return "", err
 	}
@@ -230,6 +243,54 @@ func (s *Server) postMirrorReadings(ctx context.Context, r *Request) (string, er
 		return "", nil
 	}
 	return "", &HTTPError{Status: http.StatusBadRequest, Reason: ReasonInvalidRequest, Err: errors.New("a MirrorUsagePoint takes MirrorMeterReadings")}
+}
+
+// reserveMirrors reserves the mirrors of the device lfdi for the request
+// r, and, when what r creates counts (counts), the budget of the device
+// for all of it (budgetBatch): its resources are counted once, not for
+// each item.
+func (s *Server) reserveMirrors(ctx context.Context, r *Request, lfdi string) (context.Context, *hold, error) {
+	keys := []rkey{{classMirror, lfdi}}
+	budget := ""
+	if counts(r) {
+		// The budget of no record has room for nothing: what the request
+		// creates is refused before it waits for it (reserveBudget).
+		if budget = s.budgetOf(lfdi); budget != unrecordedBudget {
+			keys = append(keys, rkey{classBudget, budget})
+		}
+	}
+	ctx, h, err := s.res.reserve(ctx, keys...)
+	if err != nil || len(keys) == 1 {
+		return ctx, h, err
+	}
+	return context.WithValue(ctx, budgetBatchKey{}, &budgetBatch{budget: budget}), h, nil
+}
+
+// defaultMaxPostItems is the most items one post of mirror readings may
+// create or update, unless Config.MaxListItems is greater.
+const defaultMaxPostItems = 4096
+
+// fitsPost refuses, with 413, a client's post of mirror readings that
+// would create or update more items than defaultMaxPostItems (or
+// Config.MaxListItems, when greater): the MeterReadings, their
+// ReadingTypes and Readings, the ReadingSets and their Readings. The work
+// of a post on the device's mirrors is bounded so.
+func (s *Server) fitsPost(r *Request, mmrs []ieee20305.MirrorMeterReading) error {
+	if !counts(r) {
+		return nil
+	}
+	limit := max(defaultMaxPostItems, s.cfg.MaxListItems)
+	n := 0
+	for i := range mmrs {
+		n += 3
+		for j := range mmrs[i].MirrorReadingSet {
+			n += 1 + len(mmrs[i].MirrorReadingSet[j].Reading)
+		}
+	}
+	if n > limit {
+		return httpError(http.StatusRequestEntityTooLarge, "a post of mirror readings of %d items, of at most %d", n, limit)
+	}
+	return nil
 }
 
 // mirrorReading stores a MirrorMeterReading of the MirrorUsagePoint mup in

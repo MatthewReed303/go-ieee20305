@@ -419,10 +419,20 @@ func TestPlainStore(t *testing.T) {
 	if err := s.serve(ctx, httptest.NewRecorder(), httptest.NewRequest(http.MethodDelete, "/derp/1", nil), op); !errors.Is(err, errFault) {
 		t.Errorf("DELETE with a failing store: %v", err)
 	}
+	// The members of a subscribed list that cannot be read: every change
+	// matches, until they are read.
 	f.arm(1)
-	if s.notifier.matches(ctx, "/edev", true, "/elsewhere/1") {
-		t.Error("a failing store matches")
+	sub := &subscription{resource: "/edev", list: true}
+	s.notifier.mu.Lock()
+	read := s.notifier.track(sub)
+	s.notifier.mu.Unlock()
+	s.notifier.readMembers(ctx, read)
+	s.notifier.mu.Lock()
+	if !s.notifier.matches(sub, "/elsewhere/1") {
+		t.Error("with members that could not be read, a change does not match")
 	}
+	s.notifier.untrack(sub)
+	s.notifier.mu.Unlock()
 	f.arm(1)
 	if _, err := s.notifier.read(ctx, p, &subscription{resource: "/edev/1"}); !errors.Is(err, errFault) {
 		t.Errorf("read with a failing store: %v", err)

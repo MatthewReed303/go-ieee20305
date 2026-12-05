@@ -123,13 +123,28 @@ events are never compared with each other. Its transitions write the EventStatus
 each event (Scheduled, Active, Cancelled), under the event's node lock so
 that an operator's PUT and a status change do not lose each other; a
 cancellation is never undone by a transition the scheduler queued before
-it. Three goroutines do it: one reads every transition of the scheduler
-and keeps the latest of each event still to be written (at most one per
-event, in the order the events became pending); the writer writes them;
-a third tells `EventMetrics` of each status written, through a queue of
-256 that drops (and counts, `Stats.DroppedEventTransitions`) what it has
-no room for, so that the writer never waits for an observer. An ended event keeps the status Active: IEEE 2030.5-2018 has no
-Completed. Ended events are dropped from the scheduler after
+it. Goroutines of the server do it: one reads every transition of the
+scheduler and keeps the latest of each event still to be written (at
+most one per event, in the order the events became pending); the writer
+hands them to a write goroutine each, one at a time per event and 16 at
+a time in all, and waits for none of them. A write waits for its event's
+lock and calls the `Store` with a context that ends after 30 s; then it
+is counted (`Stats.EventStatusWriteTimeouts`) and, when it did not
+finish, its transition is tried again unless a later one replaced it. A
+write keeps its slot until the `Store` returns, so that no more than 16
+are in the `Store` at once, whatever it does with its context. A held
+write holds its event only. The writes log through a
+queue of 64 of their own. Another goroutine tells `EventMetrics` of each
+status written, through a queue of 256 that drops (and counts,
+`Stats.DroppedEventTransitions`) what it has no room for, so that no
+write waits for an observer. The scheduler's timer reads no clock of the
+application: it runs on the system's monotonic time plus the offset of
+the last reading of `EventClock`, or of `Clock`, which requests and
+`Admin` make (`internal/clocks`). A new server schedules the events of its
+store before it serves. `Close` lets the status writes and `EventMetrics`
+finish for one second, then discards and counts the rest
+(`Stats.DiscardedStatusWrites`, `Stats.DroppedEventTransitions`). An
+ended event keeps the status Active: IEEE 2030.5-2018 has no Completed. Ended events are dropped from the scheduler after
 `EventRetention`; their nodes stay in the store.
 
 **Resources of a device** (`device.go`, `store.go`): what clients create
@@ -195,28 +210,38 @@ CONC-R01 and CONC-R02, requirement 9). "Request" is the goroutine net/http
 serves the request on, whose `http.Server` bounds how many run (the
 library admits every request it is given); "worker" is the notifier's
 goroutine of one subscription, at most `NotificationWorkers` delivering
-at once, `NotificationWorkersPerOwner` of one owner; "writer" and
-"observer" are the event goroutines (Events, above); "loop" is the agent's
+at once, `NotificationWorkersPerOwner` of one owner; "writer" is the
+goroutine of one event status write, and "observer" the goroutine of
+`EventMetrics` (Events, above); "loop" is the agent's
 goroutine of one function set; "mirror" is `Run`'s metering goroutine.
 None of them is a shared protocol path: a held callback holds its own
-request, subscription, event write or function set.
+request, subscription, event write or function set. The server's event
+timer (the scheduler's timer goroutine, which activates the events of
+every device), its transition reader and its write dispatcher run no code
+of the application, and a `Scheduler`'s timer does not call
+`Options.Conflicts` (an `Upsert` does, with no lock held). An agent's poll
+loop (`Run`, `Start`) reads its `Clock` on a goroutine of its own and
+tells `Metrics.OnPoll` and `Metrics.OnResponse` on its observation
+goroutine. Since v0.17.0.
 
 | Code | Category | Goroutine | Locks held across it | May call | Context | When it does not return |
 |---|---|---|---|---|---|---|
 | `Authorizer` | authorization | request; worker for a notification | none | the server | the request's; the attempt's, which `Close` ends | its request waits; an allow after the context ended refuses (`ErrDecisionEnded`); `Close` abandons a worker in it |
 | `OnAuthorization`, `OnRequestDone`, `Metrics.OnRequest`/`OnResponse`, `Config.OnResponse`, `PeerCertificates` | observation, identity | request | none | the server | the request's | the request waits; a panic changes nothing |
 | `Hooks` (`Get`, `Create`, `Update`, `Delete`), `FlowPolicy` | data provider | request; `Get` also on a worker | none | the server, `Admin` | the request's, or the attempt's | its request waits; a `FlowPolicy` answer after the request ended is not stored; `Close` abandons a worker in a `Get` |
-| `Store` | persistence | request, worker, writer | the reservation of the domain it writes: a device's registration, a list, a device's mirrors, a budget, or a resource whose `EventStatus` the server keeps (`server/reserve.go`) | not `Admin` for that domain: with its context, `ErrConflict` at once (also for a domain before it in the order); with another context it waits for itself | the caller's, which carries the reservations; `context.Background` on the writer | holds its domain alone: a change of that domain waits within its context, then `ErrUnavailable` (503); a change of a registration it left unfinished is read back first; `Close` abandons a worker or the writer in it |
+| `Store` | persistence | request, worker, writer | the reservation of the domain it writes: a device's registration, a device's Responses in a list or the creation of the EndDeviceList, a device's mirrors, a budget, or a resource whose `EventStatus` the server keeps (`server/reserve.go`); no domain is shared by devices that do not share a budget | not `Admin` for that domain: with its context, `ErrConflict` at once (also for a domain before it in the order); with another context it waits for itself, 30 s at most | the caller's, which carries the reservations; on the writer, one that ends after 30 s | holds its domain alone: a change of that domain waits within its context and 30 s at most, then `ErrUnavailable` (503); a change of a registration it left unfinished is read back first; `Close` abandons a worker or a writer in it |
 | `Profile` (codec, `ElementName`) | data provider | request, worker, observer | none | — | — | as the code that calls it |
 | `NotificationRetry`, `NotificationURIAllowed(Context)`, `NotificationClient` and its `Transport` | policy, authorization, transport | worker; `NotificationURIAllowed(Context)` also on the request of a subscription | a slot of the owner's share and of the server's, for the `Transport` | the server | the attempt's (1 min at most), which `Close` ends | holds its subscription and its slots; `Close` abandons it, counted |
 | `NotificationMetrics` | observation | worker | none | the server, `Close` | — | holds its subscription; `Close` abandons it |
 | `EventMetrics.OnEventTransition` | observation | observer, after the status is written | none | the server, `Close` | — | holds no status write; transitions beyond 256 are dropped and counted; `Close` abandons it, and none is reported after `Close` |
-| `Logger`, `Clock`, `EventClock` | observation, clock | every goroutine above | none: what is logged under a reservation is written after it; the clock under the scheduler's lock | — | — | as the code that calls it |
-| agent `OnDERControl` and the other event handlers, `Metrics.OnEvent` | notification | loop of the function set, one transition at a time | none | the agent, `Close` | the agent's, which `Close` ends | holds its function set (its queue is bounded and coalesces); `Close` abandons it, and its Response is not sent |
-| agent `OnAssignments`, `OnFile`, `OnDefaultDERControl`, `Metrics.OnPoll` | data provider, observation | `Run` | none | the agent | `Run`'s | `Run` waits |
+| `Logger`, `Clock`, `EventClock` | observation, clock | the server's `Logger` on every goroutine above, its `Clock` and `EventClock` on the request, `Admin` call, writer or worker that needs the time, never on the event timer; an agent's `Clock` on a goroutine of its own, read once by `New`; an agent's `Logger` on its observation goroutine, an advertisement's and a browser's on a goroutine of their own | none: what is logged under a reservation is written after it; the scheduler calls its clock with no lock held | the scheduler, for a `Clock` | — | as the code that calls it; the event timer and an agent's polls go on by the last reading; an agent's held `Clock` holds only its own goroutine, and `Close` abandons it, counted; an agent's, an advertisement's or a browser's `Logger` holds only its own goroutine: records beyond 64 (agent) or 16 (advertisement, browser) waiting are dropped and counted (`DroppedObservations`, `DroppedLogRecords`, `BrowseDroppedLogRecords`); a scheduler's `Close` calls no method of its clock |
+| `schedule` `Options.Conflicts` | policy | the goroutine of the `Upsert` or `UpsertAll` that adds or changes an event, once for each pair of overlapping events | none | the `Scheduler` | — | holds only the `Upsert` that called it; an event another call changed meanwhile is asked about again before the answers apply |
+| agent `OnDERControl` and the other event handlers, `Metrics.OnEvent` | notification | loop of the function set, one transition at a time | none | the agent, `Close` | the agent's, which `Close` ends | holds its function set (its queue is bounded and coalesces); `Close` waits one second for the transitions queued, then abandons it, counted, and discards and counts the rest (`EventStats`, `Dropped`); the Response of the one abandoned is not sent |
+| agent `OnAssignments`, `OnFile`, `OnDefaultDERControl` | data provider | the agent's delivery goroutine, one call at a time | none | the agent, `Close` | the agent's, which `Close` ends | the poll waits 10 s for its result, logs that it goes on without it, and polls on; later polls leave the latest value for it; `Close` abandons it, counted |
+| agent `Metrics.OnPoll`, `Metrics.OnResponse` | observation | the agent's observation goroutine, with its `Logger` | none | the agent, `Close` | — | calls beyond 64 waiting are dropped and counted (`DroppedObservations`); `Close` abandons it, counted |
 | agent `Readings` | data provider | mirror | none | the agent | `Run`'s | `Run` returns without it, counted (`AbandonedCallbacks`) |
 | client `RetryPolicy`, `Metrics`, `HTTPClient`, `Logger` | policy, observation, transport | the caller's | none (the client holds no lock) | the client | the call's | the call waits |
-| client `NotificationHandler` `handle`, `Authorize`, `OnNotification` | notification, authorization, observation | request | none; `handle` holds its subscription's turn, which another notification of it waits for within its request | the handler itself | the request's | the subscription's next notifications wait within their requests, then 503 |
+| client `NotificationHandler` `handle`, `Authorize`, `OnNotification` | notification, authorization, observation | request | none; `handle` holds its subscription's turn | the handler itself | the request's | another notification of its subscription is answered 503 with `Retry-After` at once (`NotificationBusy`, `BusyAnswers`) |
 | `discovery` `PacketTransport` | transport | `Advertise` and `Browse` (the first announcement or query); then, of each, one sender goroutine for `WritePacket`, the reader for `ReadPacket`, and a goroutine of its own for `Close` | none | `Close` | — | a `WritePacket` that blocks holds the packets after it: answers beyond 32 waiting are dropped and counted (`DroppedAnswers`), queries beyond 16 dropped and logged; `Advertisement.Close` waits 1 s for the goodbyes, then 1 s for the transport's `Close` and `ReadPacket`, and returns an error matching `ErrTimeout`; the end of `Browse`'s context closes its channel without waiting; the goroutines left in the transport are counted (`AbandonedCallbacks`, `BrowseAbandonedCallbacks`) until they return, and write nothing more |
 | `tlsccm` `Logger`, inner `net.Listener` and its connections | observation, transport | the listener's log goroutine; the accept loop (the inner `Accept` only); one goroutine per connection given a place (its `RemoteAddr`, the handshake), and its timer; at most 64 goroutines that close refused connections; `Close`'s closer goroutines | none | `Close` | `HandshakeTimeout` for a connection's `RemoteAddr` and handshake | entries beyond the 64 waiting are dropped and their number logged; `Close` waits 1 s for the inner listener, the connections in their handshake and the listener's goroutines, then 1 s for a call of the `Logger`; what is still in that code is counted (`tlsccm.AbandonedCallbacks`), and `Close` returns an error matching `ErrTimeout` unless only the `Logger` is left |
 

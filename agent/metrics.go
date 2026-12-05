@@ -16,11 +16,15 @@ import (
 // and OnResponse after each attempt to post a Response (with the Response's
 // status, and the error of the attempt).
 //
-// The methods are called synchronously from the agent's goroutines: they
-// must be safe for concurrent use, quick, and must not block. OnPoll is
-// called on the goroutine of Run; OnEvent on the goroutine that calls the
-// handler of the function set, before it; OnResponse on that goroutine, or
-// on Run's for a Response sent again. They may call the methods of the
+// The methods are called from the agent's goroutines: they must be safe
+// for concurrent use, quick, and must not block. OnPoll and OnResponse are
+// called on the agent's observation goroutine, after the poll or the
+// attempt, in order; beyond 64 waiting, calls are dropped and counted
+// (Agent.DroppedObservations). Before v0.15.0 OnPoll was called on the
+// goroutine of Run; before v0.17.0 OnResponse was called on the goroutine
+// that posted the Response: the function set's, or Run's for a Response
+// sent again. OnEvent is called on the goroutine that calls the handler
+// of the function set, before it. They may call the methods of the
 // Agent, Close included. A method that does not return normally is stopped
 // there: the agent logs that at Error level with the stack and goes on.
 // Embed NopMetrics to implement only some.

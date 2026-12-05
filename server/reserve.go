@@ -5,10 +5,12 @@ package server
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	ieee20305 "github.com/otfabric/go-ieee20305"
 )
@@ -20,17 +22,17 @@ import (
 //
 //   - registration: the registration of a device, by LFDI: its record, its
 //     EndDevice and its Registration, and what the server knows of it;
-//   - list: the creations in a list that deduplicate (Responses,
-//     MirrorUsagePoints), and the creation of the EndDeviceList;
-//   - mirror: the readings of the mirrors of a device, by LFDI;
+//   - list: the creations of one device in a list that deduplicate
+//     (Responses), and the creation of the EndDeviceList;
+//   - mirror: the mirrors of a device and their readings, by LFDI;
 //   - owner: the resources counted against a budget (budgetOf);
 //   - node: the write of a resource whose EventStatus the server keeps.
 //
 // Code that holds a reservation takes another of a later key only. The
 // code of the application (the Store, the Logger) runs under them, and
 // waits for none: a reservation is waited for within the context of the
-// work that wants it, which then fails with ieee20305.ErrUnavailable and
-// the context's error. The context of the work that holds reservations
+// work that wants it, and at most reservationWait, after which the work
+// fails with ieee20305.ErrUnavailable. The context of the work that holds reservations
 // carries them (the Store gets it): a call of Admin with that context that
 // wants a reservation it holds, or one before it in the order, fails at
 // once with ieee20305.ErrConflict instead of waiting for itself.
@@ -44,6 +46,15 @@ const (
 
 // classNames name the classes of keys in errors.
 var classNames = [...]string{"the registration of device", "the list", "the mirrors of device", "the resources of", "the resource"}
+
+// reservationWait bounds the wait for one reservation, whatever the
+// context of the work: a domain that stays held, by a Store that does not
+// return, holds its own changes only, each for that long at most.
+var reservationWait = 30 * time.Second
+
+// errReservationWait is matched by the error of work that waited
+// reservationWait for a domain.
+var errReservationWait = errors.New("server: the domain stayed held")
 
 // rkey is the key of a domain.
 type rkey struct {
@@ -108,14 +119,28 @@ func (r *reservations) reserve(ctx context.Context, keys ...rkey) (context.Conte
 		return ctx, nil, fmt.Errorf("%w: server: %s is wanted by code that holds %s (a Store that calls Admin with its context for the change it is making)", ieee20305.ErrConflict, keys[0], last)
 	}
 	h := &hold{r: r, keys: keys}
+	var expired <-chan time.Time
 	for _, k := range keys {
 		e := r.join(k)
 		select {
 		case <-e.token:
-		case <-ctx.Done():
-			r.leave(k, e)
-			h.release()
-			return ctx, nil, fmt.Errorf("%w: server: waiting for %s: %w", ieee20305.ErrUnavailable, k, ctx.Err())
+		default:
+			if expired == nil {
+				timer := time.NewTimer(reservationWait)
+				defer timer.Stop()
+				expired = timer.C
+			}
+			select {
+			case <-e.token:
+			case <-expired:
+				r.leave(k, e)
+				h.release()
+				return ctx, nil, fmt.Errorf("%w: server: waiting for %s: %w after %v", ieee20305.ErrUnavailable, k, errReservationWait, reservationWait)
+			case <-ctx.Done():
+				r.leave(k, e)
+				h.release()
+				return ctx, nil, fmt.Errorf("%w: server: waiting for %s: %w", ieee20305.ErrUnavailable, k, ctx.Err())
+			}
 		}
 		h.res = append(h.res, e)
 	}

@@ -45,6 +45,8 @@ func newOwnerHarnessOf(t *testing.T, cfg Config, aggCert *x509.Certificate) *own
 	ls := &listeners{release: make(chan struct{}), held: make(chan string, 64), got: make(chan string, 64)}
 	cfg.NotificationClient = &http.Client{Transport: ls}
 	cfg.NotificationURIAllowed = func(*url.URL) bool { return true }
+	// The aggregator registers devices the server was not given.
+	cfg.AggregatorFirstClaim = true
 	cfg.PeerCertificates = func(r *http.Request) ([]*x509.Certificate, error) {
 		if r.Header.Get("X-Test-Peer") == "agg" {
 			return []*x509.Certificate{aggCert}, nil
@@ -63,7 +65,7 @@ func newOwnerHarnessOf(t *testing.T, cfg Config, aggCert *x509.Certificate) *own
 }
 
 // register has the aggregator register an EndDevice for l, an LFDI the
-// server was not given, as Config.AssignedDevicesOnly false lets it.
+// server was not given, as Config.AggregatorFirstClaim lets it.
 func (h *ownerHarness) register(t *testing.T, l security.LFDI) {
 	t.Helper()
 	lfdi := ieee20305.HexBinary160(l[:])

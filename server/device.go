@@ -230,9 +230,23 @@ func (s *Server) budgetOf(owner string) string {
 	return owner
 }
 
+// firstClaim reports whether an aggregator registers a device the server
+// was not given (Config.AggregatorFirstClaim).
+func (s *Server) firstClaim() bool {
+	return s.cfg.AggregatorFirstClaim && !s.cfg.AssignedDevicesOnly
+}
+
+// unrecorded reports whether owner is a device the server has no record
+// of (deviceInfo.Unrecorded): it is sent no notifications.
+func (s *Server) unrecorded(owner string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.devices[owner].Unrecorded
+}
+
 // unrecordedBudget is the budget of the devices that are Unrecorded
-// (budgetOf): one for all of them, with room for no resource (room) and
-// one share of the notification workers. No LFDI is spelled so.
+// (budgetOf): one for all of them, with room for no resource (room). No
+// LFDI is spelled so.
 const unrecordedBudget = "unrecorded"
 
 // The server keeps a record of each device whose EndDevice it creates, in
@@ -398,7 +412,7 @@ func (s *Server) newList(resource string) any {
 //     for it, or a new one with in-band registration (Config);
 //   - an aggregator posts the EndDevice of a device it manages, with its
 //     lFDI: one the operator assigned it (DeviceSpec.ManagedBy), or one
-//     the server was not given, unless Config.AssignedDevicesOnly;
+//     the server was not given, with Config.AggregatorFirstClaim;
 //   - an operator posts any EndDevice: with an lFDI, of a device the
 //     server then knows.
 //
@@ -464,9 +478,9 @@ func (s *Server) createEndDevice(ctx context.Context, r *Request) (string, error
 	}
 	// Of the devices the operator gave the server (an operator too), an
 	// aggregator registers those the operator assigned it alone; of the
-	// others, none when AssignedDevicesOnly.
+	// others, none but with AggregatorFirstClaim.
 	if info.ManagedBy != "" && ((isKnown && known.ManagedBy != info.ManagedBy) ||
-		(!isKnown && s.cfg.AssignedDevicesOnly)) {
+		(!isKnown && !s.firstClaim())) {
 		return "", httpError(http.StatusForbidden, "device %s is not managed by the client", lfdi)
 	}
 	if isKnown {
@@ -544,25 +558,63 @@ const defaultMaxManagedDevices = 1000
 
 // room returns nil when the devices of budget (a key of budgetOf) may own n
 // more resources, and else the error of a request that would create them:
-// 403. The caller holds the budget (reserveBudget).
+// 403. The caller holds the budget (reserveBudget). Under a batch of the
+// budget (reserveMirrors), the resources are counted once, and those room
+// allows are added to the count.
 func (s *Server) room(ctx context.Context, budget string, n int) error {
+	return s.roomFor(ctx, budget, n, true)
+}
+
+// roomFor is room; take adds the n resources to the count of a batch.
+func (s *Server) roomFor(ctx context.Context, budget string, n int, take bool) error {
 	if budget == unrecordedBudget {
-		s.refused.Add(1)
-		return &HTTPError{Status: http.StatusForbidden, Err: fmt.Errorf("%w: the server has no record of whether an aggregator manages the device: provision it (Admin.ProvisionDevice)", errResourceLimit)}
+		return s.refuseUnrecorded()
 	}
 	if s.maxOwned == 0 || budget == "" {
 		return nil
 	}
-	have, err := s.ownedBy(ctx, budget)
-	if err != nil {
-		return err
+	var have int
+	b, batched := ctx.Value(budgetBatchKey{}).(*budgetBatch)
+	if batched && b.budget == budget && b.counted {
+		have = b.have
+	} else {
+		var err error
+		if have, err = s.ownedBy(ctx, budget); err != nil {
+			return err
+		}
+		if batched && b.budget == budget {
+			b.have, b.counted = have, true
+		}
 	}
 	if have > s.maxOwned-n {
 		s.refused.Add(1)
 		return &HTTPError{Status: http.StatusForbidden, Err: fmt.Errorf("%w: device %s and the devices it manages own %d resources, of at most %d", errResourceLimit, budget, have, s.maxOwned)}
 	}
+	if batched && take && b.budget == budget {
+		b.have += n
+	}
 	return nil
 }
+
+// refuseUnrecorded is the error of a request that would create a resource
+// counted against unrecordedBudget, which has room for none. It is
+// refused before the budget is reserved: the devices of that budget wait
+// for no one.
+func (s *Server) refuseUnrecorded() error {
+	s.refused.Add(1)
+	return &HTTPError{Status: http.StatusForbidden, Err: fmt.Errorf("%w: the server has no record of whether an aggregator manages the device: provision it (Admin.ProvisionDevice)", errResourceLimit)}
+}
+
+// budgetBatch is the budget a request holds for all it creates
+// (reserveMirrors), and the count of the resources of that budget once read.
+type budgetBatch struct {
+	budget  string
+	have    int
+	counted bool
+}
+
+// budgetBatchKey is the key of the context value of a budgetBatch.
+type budgetBatchKey struct{}
 
 // takeManaged takes one of the devices the aggregator agg may register
 // that the server was not given (Config.MaxManagedDevices), for a
@@ -600,13 +652,20 @@ func (s *Server) fits(ctx context.Context, r *Request, owner string, n int) erro
 		return err
 	}
 	defer h.release()
-	return s.room(ctx, budget, n)
+	return s.roomFor(ctx, budget, n, false)
 }
 
 // reserveBudget serializes the creations counted against the resources of
 // budget (a key of budgetOf), so that requests at once do not pass the cap
-// together.
+// together. Under a batch of that budget (reserveMirrors) it reserves nothing
+// more: the batch holds it.
 func (s *Server) reserveBudget(ctx context.Context, budget string) (context.Context, *hold, error) {
+	if b, ok := ctx.Value(budgetBatchKey{}).(*budgetBatch); ok && b.budget == budget {
+		return ctx, &hold{r: &s.res}, nil
+	}
+	if budget == unrecordedBudget {
+		return ctx, nil, s.refuseUnrecorded()
+	}
 	return s.res.reserve(ctx, rkey{classBudget, budget})
 }
 

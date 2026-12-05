@@ -93,7 +93,15 @@ Browsing goes on until ctx is done; then the channel is closed. The queries afte
 func BrowseAbandonedCallbacks() int
 ```
 
-BrowseAbandonedCallbacks returns the goroutines of the browsing of every Browse whose context is done and whose channel is closed that are still in the code of its transport (ReadPacket, WritePacket or Close): they end when it returns, and write nothing more. Since v0.14.0.
+BrowseAbandonedCallbacks returns the goroutines of the browsing of every Browse whose context is done and whose channel is closed that are still in the code of its transport (ReadPacket, WritePacket or Close), or, since v0.17.0, in its Logger: they end when it returns, and write nothing more. Since v0.14.0.
+
+### func BrowseDroppedLogRecords
+
+```go
+func BrowseDroppedLogRecords() uint64
+```
+
+BrowseDroppedLogRecords returns the log records of every Browse dropped because browseLogQueue (16) records already waited for its Logger, or because its browsing had ended. Since v0.17.0.
 
 ## Types
 
@@ -111,7 +119,12 @@ type AdvertiseOptions struct {
 	// when it is closed.
 	Transport PacketTransport
 	// Logger receives the advertisement's log (see ieee20305.Logger), such
-	// as answers that cannot be sent; none when nil.
+	// as answers that cannot be sent; none when nil. It runs on a goroutine
+	// of its own, never on the goroutines that read queries or write
+	// packets: records wait for it in a queue of logQueue (16), and one
+	// that finds the queue full is dropped and counted
+	// (DroppedLogRecords). Since v0.15.0; before, those goroutines called
+	// it.
 	Logger ieee20305.Logger
 }
 ```
@@ -131,6 +144,11 @@ type Advertisement struct {
 	// announcement is the announcement of the records, encoded.
 
 	// the goodbyes for the sender, or nil
+
+	// logs runs the Logger. writeErrors counts the packets the transport
+	// failed to write; failLogged is set while a record of a failure
+	// waits for the Logger, so that failures are logged at the pace of
+	// the Logger.
 
 	// The sender writes every packet after the first announcement
 	// (sender). byeSent is closed once the goodbyes were written, or
@@ -182,6 +200,14 @@ func (a *Advertisement) DroppedAnswers() uint64
 
 DroppedAnswers returns the answers to queries that were dropped because answerQueue (32) answers already waited for the transport. Since v0.13.0.
 
+#### func (Advertisement) DroppedLogRecords
+
+```go
+func (a *Advertisement) DroppedLogRecords() uint64
+```
+
+DroppedLogRecords returns the log records dropped because logQueue (16) records already waited for the Logger, or because the advertisement was closed (since v0.17.0). Since v0.15.0.
+
 #### func (Advertisement) Service
 
 ```go
@@ -189,6 +215,14 @@ func (a *Advertisement) Service() Service
 ```
 
 Service returns the service as advertised, with its defaults filled in.
+
+#### func (Advertisement) WriteErrors
+
+```go
+func (a *Advertisement) WriteErrors() uint64
+```
+
+WriteErrors returns the packets (answers, announcements) the transport failed to write. Since v0.15.0.
 
 ### type BrowseOptions
 
@@ -212,7 +246,14 @@ type BrowseOptions struct {
 	// (RFC 6762, section 5.4).
 	Unicast bool
 	// Logger receives the browser's log (see ieee20305.Logger), such as
-	// queries that cannot be sent; none when nil.
+	// queries that cannot be sent; none when nil. It runs on a goroutine
+	// of its own: browseLogQueue (16) records wait for it, and a record
+	// that finds them all waiting is dropped and counted
+	// (BrowseDroppedLogRecords). When the browsing ends, the Logger gets
+	// the records that wait for it, and BrowseAbandonedCallbacks counts
+	// its goroutine while it is in the Logger. Since v0.17.0; before, the
+	// Logger ran on the goroutines that read the responses, deliver and
+	// write the queries, and one that blocked held them.
 	Logger ieee20305.Logger
 }
 ```

@@ -173,16 +173,10 @@ func (a *Agent) pollFiles(ctx context.Context, fsas []*ieee20305.FunctionSetAssi
 			key := f.GetHref() + "|" + string(f.MfVer)
 			current[key] = true
 			a.mu.Lock()
-			seen := a.files[key]
-			a.mu.Unlock()
-			if seen {
-				continue
+			if !a.files[key] && a.nextFiles[key] == nil {
+				// Queued for OnFile, unless queued or being delivered.
+				a.nextFiles[key] = f
 			}
-			if err := a.call("Config.OnFile", func() error { return a.cfg.OnFile(ctx, f) }); err != nil {
-				return err
-			}
-			a.mu.Lock()
-			a.files[key] = true
 			a.mu.Unlock()
 		}
 	}
@@ -193,8 +187,17 @@ func (a *Agent) pollFiles(ctx context.Context, fsas []*ieee20305.FunctionSetAssi
 			delete(a.files, key)
 		}
 	}
+	for key := range a.nextFiles {
+		if !current[key] {
+			delete(a.nextFiles, key)
+		}
+	}
+	queued := len(a.nextFiles) > 0
 	a.mu.Unlock()
-	return nil
+	if !queued {
+		return nil
+	}
+	return a.deliverFiles(ctx)
 }
 
 // PutFileStatus puts the FileStatus of the device.

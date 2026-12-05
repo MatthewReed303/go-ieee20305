@@ -20,6 +20,7 @@ import (
 	"github.com/otfabric/go-ieee20305/internal/callback"
 	"github.com/otfabric/go-ieee20305/internal/clamp"
 	"github.com/otfabric/go-ieee20305/internal/dnsmsg"
+	"github.com/otfabric/go-ieee20305/internal/lane"
 )
 
 // TTLs of the records of an advertisement (RFC 6762, section 10): records
@@ -52,9 +53,18 @@ type AdvertiseOptions struct {
 	// when it is closed.
 	Transport PacketTransport
 	// Logger receives the advertisement's log (see ieee20305.Logger), such
-	// as answers that cannot be sent; none when nil.
+	// as answers that cannot be sent; none when nil. It runs on a goroutine
+	// of its own, never on the goroutines that read queries or write
+	// packets: records wait for it in a queue of logQueue (16), and one
+	// that finds the queue full is dropped and counted
+	// (DroppedLogRecords). Since v0.15.0; before, those goroutines called
+	// it.
 	Logger ieee20305.Logger
 }
+
+// logQueue bounds the log records that wait for the Logger of an
+// advertisement.
+const logQueue = 16
 
 // Advertisement is a service being advertised by Advertise.
 type Advertisement struct {
@@ -75,6 +85,13 @@ type Advertisement struct {
 	wake         chan struct{}
 	answers      chan outgoing
 	dropped      atomic.Uint64
+	// logs runs the Logger. writeErrors counts the packets the transport
+	// failed to write; failLogged is set while a record of a failure
+	// waits for the Logger, so that failures are logged at the pace of
+	// the Logger.
+	logs        *lane.Lane
+	writeErrors atomic.Uint64
+	failLogged  atomic.Bool
 
 	// The sender writes every packet after the first announcement
 	// (sender). byeSent is closed once the goodbyes were written, or
@@ -137,9 +154,9 @@ func Advertise(ctx context.Context, s Service, o AdvertiseOptions) (*Advertiseme
 			return nil, err
 		}
 	}
+	inner := callback.Guard(ieee20305.ComponentLogger(o.Logger, "discovery"))
 	a := &Advertisement{
 		t:       t,
-		log:     callback.Guard(ieee20305.ComponentLogger(o.Logger, "discovery")),
 		svc:     s,
 		records: records(s),
 		wake:    make(chan struct{}, 1),
@@ -157,6 +174,10 @@ func Advertise(ctx context.Context, s Service, o AdvertiseOptions) (*Advertiseme
 		_ = t.Close()
 		return nil, err
 	}
+	a.logs = lane.New(lane.Options{Size: logQueue, Start: a.startLogger, OnGoexit: func() {
+		inner.Errorf("the Logger did not return normally (runtime.Goexit): its record is lost")
+	}})
+	a.log = lane.Logger(a.logs, inner)
 	a.startSender()
 	a.wg.Go(func() {
 		select {
@@ -227,9 +248,48 @@ func (a *Advertisement) Close() error {
 		}
 		close(a.gone)
 		a.err = errors.Join(err, a.closeTransport())
+		// The Logger gets what is queued, on its goroutine, which Close
+		// does not wait for while it is in the Logger (AbandonedCallbacks).
+		a.logs.Stop()
 	})
 	return a.err
 }
+
+// logWorker counts the goroutine of the Logger in live.
+type logWorker struct{ a *Advertisement }
+
+func (a *Advertisement) startLogger() lane.Worker {
+	a.live.Add(1)
+	return logWorker{a}
+}
+
+func (logWorker) Enter() {}
+func (logWorker) Leave() {}
+func (w logWorker) End() { w.a.live.Add(-1) }
+
+// writeFailed counts a packet the transport failed to write, and logs it
+// unless a record of an earlier failure still waits for the Logger.
+func (a *Advertisement) writeFailed(format string, arg any, err error) {
+	n := a.writeErrors.Add(1)
+	if !a.failLogged.CompareAndSwap(false, true) {
+		return
+	}
+	if !a.logs.Do(func() {
+		a.failLogged.Store(false)
+		a.log.Warnf(format+": %v (%d packets not written so far)", arg, err, n)
+	}) {
+		a.failLogged.Store(false)
+	}
+}
+
+// WriteErrors returns the packets (answers, announcements) the transport
+// failed to write. Since v0.15.0.
+func (a *Advertisement) WriteErrors() uint64 { return a.writeErrors.Load() }
+
+// DroppedLogRecords returns the log records dropped because logQueue (16)
+// records already waited for the Logger, or because the advertisement was
+// closed (since v0.17.0). Since v0.15.0.
+func (a *Advertisement) DroppedLogRecords() uint64 { return a.logs.Dropped() }
 
 // closeTransport closes the transport on a goroutine of its own, counted
 // in live, and waits goodbyeWait at most for its Close and then for the
@@ -376,7 +436,7 @@ func (a *Advertisement) sender() {
 			a.mu.Unlock()
 			if announce != nil {
 				if err := a.write(announce, netip.AddrPort{}); err != nil {
-					a.log.Warnf("announcing %s again: %v", a.svc.Instance, err)
+					a.writeFailed("announcing %s again", a.svc.Instance, err)
 				}
 			}
 			if bye != nil {
@@ -388,7 +448,7 @@ func (a *Advertisement) sender() {
 			}
 		case p := <-a.answers:
 			if err := a.write(p.data, p.dst); err != nil {
-				a.log.Warnf("answering %v: %v", p.dst, err)
+				a.writeFailed("answering %v", p.dst, err)
 			}
 		}
 	}

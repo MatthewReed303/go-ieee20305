@@ -96,7 +96,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		s.log.Debugf("%s %s from %s: %d in %v", r.Method, r.URL.Path, p.LFDI, rec.status, d)
 	}()
-	if s.isClosed() {
+	if s.isClosing() {
 		rec.classify(OutcomeClosed, errClosed)
 		http.Error(rec, "server closed", http.StatusServiceUnavailable)
 		returned = true

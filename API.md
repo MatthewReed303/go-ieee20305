@@ -188,7 +188,8 @@ type NotificationConfig struct {
 	OnNotification   func(NotificationReport) // each request answered
 }
 type NotificationReport struct { RemoteAddr, Subscription string; Status int; Outcome NotificationOutcome; Err error }
-type NotificationOutcome int // NotificationTaken, NotificationDuplicate, NotificationRefused, ..., NotificationNotAnswered
+type NotificationOutcome int // NotificationTaken, NotificationDuplicate, NotificationRefused, ..., NotificationNotAnswered, NotificationBusy
+func (h *NotificationHandler) BusyAnswers() uint64 // notifications answered 503 because another of their subscription was being handled
 ```
 
 The handler passes on a notification only when its content is new, and
@@ -210,8 +211,9 @@ The behaviour of a device on a client.
 func New(cfg Config) (*Agent, error)
 func (a *Agent) Run(ctx context.Context) error   // register, then poll until ctx ends, Close or a permanent error
 func (a *Agent) Start(ctx context.Context) error // only register: DeviceCapability, time, EndDevice, PIN, FSAs
-func (a *Agent) Close()                          // ends Run (ErrClosed); does not wait for application code; may be called twice, at once, and from a handler
+func (a *Agent) Close()                          // ends Run (ErrClosed); lets the handlers take the queued transitions for 1 s, then discards and counts the rest; does not wait for application code beyond that; may be called twice, at once, and from a handler
 func (a *Agent) AbandonedCallbacks() int         // after Close: the agent's goroutines still in application code (a handler, Readings)
+func (a *Agent) DroppedObservations() uint64     // log records and Metrics.OnPoll calls dropped while 64 waited
 ```
 
 ### Config
@@ -270,9 +272,9 @@ func New(cfg Config) (*Server, error)
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request)
 func (s *Server) Admin() *Admin
 func (s *Server) Store() Store
-func (s *Server) Stats() Stats  // RefusedResources, TrimmedResources, RefusedNotificationURIs, NotificationSlotTimeouts, DroppedEventTransitions
+func (s *Server) Stats() Stats  // RefusedResources, TrimmedResources, RefusedNotificationURIs, NotificationSlotTimeouts, DroppedEventTransitions, EventStatusWriteTimeouts, DiscardedStatusWrites, DiscardedNotifications, WithheldNotifications
 func (s *Server) MetricsExtensions() MetricsExtensions // the optional Metrics found: Notification, Event
-func (s *Server) Close() error  // nil; does not wait for application code; may be called twice, at once, and from application code
+func (s *Server) Close() error  // nil; lets status writes, EventMetrics and notifications finish for 1 s, then discards and counts the rest; does not wait for application code beyond that; may be called twice, at once, and from application code
 func (s *Server) AbandonedCallbacks() int // after Close: the server's goroutines still in application code
 ```
 
@@ -284,7 +286,8 @@ func (s *Server) AbandonedCallbacks() int // after Close: the server's goroutine
 | `Profile`, `DefaultEdition` | The documents served (`StandardProfile`, `csipserver.Profile`) and the default edition of devices |
 | `PeerCertificates` | How a request's client certificates are found (`tlsccm.PeerCertificates` behind the CCM_8 listener) |
 | `InBandRegistration` | Unknown devices may post their EndDevice |
-| `AssignedDevicesOnly` | Aggregators register only the devices assigned to them (`DeviceSpec.ManagedBy`), not devices the server was not given |
+| `AggregatorFirstClaim` | Aggregators also register devices the server was not given, the first to post an LFDI taking it (CSIP-AUS enrolment); off by default, when aggregators register only the devices assigned to them (`DeviceSpec.ManagedBy`). Read the warning in [SECURITY.md](SECURITY.md#device-identity) first |
+| `AssignedDevicesOnly` | Deprecated: the default since v0.17.0; set, it overrides `AggregatorFirstClaim` |
 | `PollRate`, `DefaultLimit`, `MaxLimit`, `MaxRequestBytes` | What the server tells and takes |
 | `EnableDiscouraged`, `Disable`, `ClientLists` | Methods beyond, or short of, the WADL's conformance |
 | `NotificationClient`, `NotificationURIAllowed` or `NotificationURIAllowedContext`, `NotificationWorkers`, `NotificationRetry`, `NotificationCancelAfter` | Subscriptions: the client of the notifier (`NewNotificationClient`), the guard of the URIs devices choose (`DefaultNotificationURIAllowed`; with a context that `Close` ends), and delivery |
@@ -399,8 +402,13 @@ is the URL of its DeviceCapability. `ErrNoDcap` matches `ErrProtocol`.
 
 `Advertisement.Close` waits for the goodbyes 1 s at most (then an error
 matching `ErrTimeout`); `Advertisement.AbandonedCallbacks` counts a
-`WritePacket` it did not wait for, and `Advertisement.DroppedAnswers` the
-answers dropped while 32 waited for the transport.
+`WritePacket` it did not wait for or a `Logger` call, `Advertisement.DroppedAnswers` the
+answers dropped while 32 waited for the transport, `Advertisement.WriteErrors`
+the packets the transport did not write, and `Advertisement.DroppedLogRecords`
+the log records dropped while 16 waited for the `Logger`. `Browse` calls its
+`Logger` on a goroutine of its own too: `BrowseDroppedLogRecords` counts the
+records dropped while 16 waited, and `BrowseAbandonedCallbacks` a `Logger`
+call still in progress when the browsing ended.
 
 ## Packages `csipaus`, `csipaus/csipserver`, `csipaus/csipclient`
 
@@ -441,13 +449,23 @@ See [tlsccm/README.md](tlsccm/README.md).
 - An `agent.Agent` runs its own goroutines; its methods may be called from
   any goroutine. Its handlers (`OnDERControl`, …) are called from the agent's
   goroutines: make them safe for concurrent use, and return quickly.
-- `Logger` and `Metrics` implementations are called synchronously from many
-  goroutines: they must be safe for concurrent use and must not block.
+- `Logger` and `Metrics` implementations are called from many goroutines:
+  they must be safe for concurrent use and must not block. An agent calls
+  its `Logger`, `Metrics.OnPoll` and `Metrics.OnResponse`, and an
+  advertisement and a browser their `Logger`, on a goroutine of their own,
+  and drops and counts what finds the queue full
+  (`Agent.DroppedObservations`, `Advertisement.DroppedLogRecords`,
+  `BrowseDroppedLogRecords`). An agent reads its `Clock` on a goroutine of
+  its own, and a server's event timer reads no clock of the application.
+- An agent calls `OnAssignments`, `OnFile` and `OnDefaultDERControl` on its
+  delivery goroutine; a poll waits up to 10 s for each.
+- A `schedule.Scheduler` calls its `Clock` and `Options.Conflicts` with no
+  lock held, and its `Close` calls no method of the `Clock`.
 - A `server.Store` must be safe for concurrent use. The server holds, during a call,
-  the domain of the change it makes (a device's registration, a list, a
-  device's mirrors, a budget, an event's resource) and no other; a change
-  of the same domain waits within its context, then fails with
-  `ErrUnavailable` (503). A `Store` must not call `Admin` for the domain
+  the domain of the change it makes (a device's registration, a device's
+  Responses in a list, a device's mirrors, a budget, an event's resource)
+  and no other; a change of the same domain waits within its context and
+  30 s at most, then fails with `ErrUnavailable` (503). A `Store` must not call `Admin` for the domain
   it writes: with the context it was given that fails at once with
   `ErrConflict`. A call that returned changes nothing afterwards; a
   registration the server could not finish or undo is read back from the
