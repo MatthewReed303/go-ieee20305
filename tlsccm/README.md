@@ -39,11 +39,19 @@ source, so that it takes 16 sources to hold every place. A source is an
 IPv4 address, or the /64 prefix of an IPv6 address (one IPv6 host commonly
 has a whole /64; an IPv4 address mapped into IPv6 counts as the IPv4
 address). Raise `MaxPendingPerSource` for clients behind one address (a
-NAT, a proxy) that open more connections at once. A connection
-over either bound is closed as soon as it is accepted, and logged. A
-connection holds its place in its handshake for `HandshakeTimeout` at most:
-the handshake runs no code of the application (certificates are verified by
-`security`), and the timeout closes the connection whatever the peer does. The `Logger` is called on a goroutine of the listener's own, after
+NAT, a proxy) that open more connections at once.
+
+The goroutine that accepts calls no method of a connection. Each connection
+given a place has a goroutine of its own, which calls its `RemoteAddr`,
+then takes the share of its source, then runs the handshake. A connection
+over the share is closed there, and one over the 1024 on one of at most 64
+goroutines that close refused connections; both are logged. A connection
+holds its place for `HandshakeTimeout` at most, its `RemoteAddr` included:
+the handshake runs no code of the application but the methods of the
+connection (certificates are verified by `security`), and the timeout
+closes the connection whatever the peer does. A panic in a method of a
+connection, or `runtime.Goexit` in one, ends that connection only, and is
+logged. The `Logger` is called on a goroutine of the listener's own, after
 the connection is closed: no connection waits for it. When it does not keep
 up, an entry that finds 64 waiting is dropped, and the number dropped is
 logged after the next entry; an entry whose call panics is lost.
@@ -51,8 +59,8 @@ logged after the next entry; an entry whose call panics is lost.
 `Close` closes the inner listener and the connections in their handshake,
 and waits at most a second for them and the listener's goroutines, then at
 most a second for a call of the `Logger` in progress. When the inner
-listener's `Accept` or `Close`, a connection's read, write or `Close`, or
-the `Logger` does not return, `Close` returns an error matching
+listener's `Accept` or `Close`, a method of a connection (`RemoteAddr`, a
+read, write or `Close`), or the `Logger` does not return, `Close` returns an error matching
 `ieee20305.ErrTimeout` (the `Logger` alone: no error), and
 `tlsccm.AbandonedCallbacks(l)` counts the goroutines still in that code
 until they return. No goroutine of the listener waits for them.
