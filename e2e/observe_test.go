@@ -132,7 +132,17 @@ func TestObservability(t *testing.T) {
 		_, _ = cl.DeviceCapability(context.Background())
 	}
 
-	if c.get("client.request") != 50 || c.get("client.response")+c.get("client.error") != 50 {
+	// The client's Metrics run on its observation goroutine, and may come
+	// after the call returned; one that found the queue full is counted.
+	complete := func() bool {
+		return c.get("client.request") == 50 && c.get("client.response")+c.get("client.error") == 50
+	}
+	eventually(t, "the client's observations", func() bool { return complete() || cl.DroppedObservations() > 0 })
+	if !complete() {
+		t.Logf("client: %d observations dropped", cl.DroppedObservations())
+	}
+	if c.get("client.request") > 50 || c.get("client.response")+c.get("client.error") > 50 ||
+		(cl.DroppedObservations() == 0 && !complete()) {
 		t.Errorf("client: %d requests, %d responses, %d errors", c.get("client.request"), c.get("client.response"), c.get("client.error"))
 	}
 	if c.get("client.retry") == 0 {

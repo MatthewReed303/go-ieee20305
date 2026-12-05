@@ -9,7 +9,9 @@
 // it counts as running application code (Worker.Enter): the owner's Close
 // does not wait for it. A call that ends the goroutine (runtime.Goexit) is
 // reported to OnGoexit, and the lane goes on on a new goroutine. Close
-// stops taking calls; the goroutine runs those queued and ends.
+// stops taking calls; the goroutine runs those queued and ends. A
+// Transient lane has a goroutine only while calls are queued, for an
+// owner that has no Close.
 package lane
 
 import (
@@ -35,6 +37,9 @@ type Options struct {
 	// OnGoexit is told, on the new goroutine, that a call ended the last
 	// one; nil for none.
 	OnGoexit func()
+	// Transient ends the goroutine when the queue is empty: Do starts a
+	// new one for the next call.
+	Transient bool
 }
 
 // Lane is a queue of calls and the goroutine that runs them.
@@ -50,12 +55,19 @@ type Lane struct {
 	// when it starts one (Stop).
 	inCall bool
 	state  chan struct{}
+	// running is set while a goroutine of a Transient lane runs; doneOnce
+	// closes done.
+	running  bool
+	doneOnce sync.Once
 }
 
 // New returns a Lane and starts its goroutine.
 func New(o Options) *Lane {
 	l := &Lane{o: o, wake: make(chan struct{}, 1), done: make(chan struct{}), state: make(chan struct{}, 1)}
-	l.start(false)
+	if !o.Transient {
+		l.running = true
+		l.start(false)
+	}
 	return l
 }
 
@@ -75,7 +87,13 @@ func (l *Lane) Do(f func()) bool {
 		return false
 	}
 	l.queue = append(l.queue, f)
+	idle := !l.running
+	l.running = true
 	l.mu.Unlock()
+	if idle {
+		l.start(false)
+		return true
+	}
 	select {
 	case l.wake <- struct{}{}:
 	default:
@@ -98,7 +116,11 @@ func (l *Lane) Dropped() uint64 { return l.dropped.Load() }
 func (l *Lane) Close() {
 	l.mu.Lock()
 	l.closed = true
+	idle := !l.running
 	l.mu.Unlock()
+	if idle {
+		l.end()
+	}
 	select {
 	case l.wake <- struct{}{}:
 	default:
@@ -125,8 +147,11 @@ func (l *Lane) Stop() {
 	}
 }
 
+// end closes done.
+func (l *Lane) end() { l.doneOnce.Do(func() { close(l.done) }) }
+
 // next returns the next call, or false once the lane is closed and its
-// queue empty.
+// queue empty, or, Transient, once its queue is empty.
 func (l *Lane) next() (func(), bool) {
 	for {
 		l.mu.Lock()
@@ -141,10 +166,12 @@ func (l *Lane) next() (func(), bool) {
 			return f, true
 		}
 		closed := l.closed
-		l.mu.Unlock()
-		if closed {
+		if closed || l.o.Transient {
+			l.running = false
+			l.mu.Unlock()
 			return nil, false
 		}
+		l.mu.Unlock()
 		<-l.wake
 	}
 }
@@ -167,7 +194,12 @@ func (l *Lane) run(w Worker, exited bool) {
 		f, ok := l.next()
 		if !ok {
 			returned = true
-			close(l.done)
+			l.mu.Lock()
+			closed := l.closed
+			l.mu.Unlock()
+			if closed {
+				l.end()
+			}
 			return
 		}
 		l.call(w, f)

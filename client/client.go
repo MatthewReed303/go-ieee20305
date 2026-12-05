@@ -17,11 +17,14 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	ieee20305 "github.com/otfabric/go-ieee20305"
 	"github.com/otfabric/go-ieee20305/internal/callback"
+	"github.com/otfabric/go-ieee20305/internal/lane"
 	"github.com/otfabric/go-ieee20305/security"
 )
 
@@ -65,6 +68,17 @@ type Config struct {
 	// ieee20305.NoRetry() when nil; ieee20305.ExponentialBackoff{} retries
 	// what may succeed (unavailable, 5xx, timeout) a few times. GET, HEAD,
 	// PUT and DELETE are retried; POST only with RetryPOST.
+	//
+	// A RetryPolicy of the application (not NoRetry or an
+	// ExponentialBackoff) is called on a goroutine of its own, and the
+	// call waits for its answer retryPolicyWait (1 s) at most, and no
+	// longer than its context. One that has not answered by then is
+	// abandoned and counted (AbandonedCallbacks while it runs,
+	// AbandonedTotal), and the default applies: the request is not sent
+	// again, and the call returns its error. One that panics or ends its
+	// goroutine is logged, and the default applies too. Before v0.18.0 it
+	// ran on the goroutine of the call, which waited for it, and a panic
+	// reached the caller.
 	RetryPolicy ieee20305.RetryPolicy
 	// RetryPOST lets RetryPolicy retry POSTs too. A POST whose answer is
 	// lost may have taken effect: send it again only to a server that
@@ -72,10 +86,15 @@ type Config struct {
 	// Responses and mirrors).
 	RetryPOST bool
 	// Metrics receives the client's requests, to count and time them; none
-	// when nil.
+	// when nil. It runs on the client's observation goroutine (see
+	// Metrics).
 	Metrics Metrics
 	// Logger receives the client's log (see ieee20305.Logger): a Debug
-	// line per request. None when nil.
+	// line per request. None when nil. It runs on the client's observation
+	// goroutine, with Metrics: observeQueue (64) records and calls wait
+	// for it, and one that finds them all waiting is dropped and counted
+	// (DroppedObservations). Before v0.18.0 the Logger and Metrics ran on
+	// the goroutine of the call, which waited for them.
 	Logger ieee20305.Logger
 	// MaxListItems limits the items Iterate and Walk read of one list, as
 	// a list could claim to have any number: 100000 when zero.
@@ -98,7 +117,30 @@ type Client struct {
 	extensions MetricsExtensions
 	// retryPOST is Config.RetryPOST.
 	retryPOST bool
+	// obs runs the Logger and Metrics, with a goroutine only while calls
+	// wait for it.
+	obs *lane.Lane
+	// abandoned counts the calls of RetryPolicy the client stopped waiting
+	// for that have not returned; abandonedTotal all it stopped waiting for.
+	abandoned      atomic.Int64
+	abandonedTotal atomic.Uint64
 }
+
+// observeQueue bounds the log records and Metrics calls that wait for the
+// observation goroutine of a client.
+const observeQueue = 64
+
+// retryPolicyWait is how long a call waits for the answer of a RetryPolicy
+// of the application; a variable for the tests.
+var retryPolicyWait = time.Second
+
+// noWorker is the accounting of the observation goroutine: none, as a
+// Client has no Close that would wait for it.
+type noWorker struct{}
+
+func (noWorker) Enter() {}
+func (noWorker) Leave() {}
+func (noWorker) End()   {}
 
 // New returns a Client for cfg.
 func New(cfg Config) (*Client, error) {
@@ -120,7 +162,13 @@ func New(cfg Config) (*Client, error) {
 	if c.maxBytes <= 0 {
 		c.maxBytes = defaultMaxResponseBytes
 	}
-	c.log = callback.Guard(ieee20305.ComponentLogger(cfg.Logger, "client"))
+	inner := callback.Guard(ieee20305.ComponentLogger(cfg.Logger, "client"))
+	c.obs = lane.New(lane.Options{Size: observeQueue, Transient: true,
+		Start: func() lane.Worker { return noWorker{} },
+		OnGoexit: func() {
+			inner.Errorf("the Logger or Metrics did not return normally (runtime.Goexit): its record or call is lost")
+		}})
+	c.log = lane.Logger(c.obs, inner)
 	c.retry, c.retryPOST, c.metrics = cfg.RetryPolicy, cfg.RetryPOST, cfg.Metrics
 	if c.metrics == nil {
 		c.metrics = NopMetrics{}
@@ -414,27 +462,122 @@ func (c *Client) do(ctx context.Context, method, href string, q url.Values, body
 	return resp, out, err
 }
 
-// onRequest, onResponse, onError and onRetry call the Metrics of the
-// application: a method that does not return normally is stopped here and
-// logged, and the call of the client goes on as if it had returned.
+// onRequest, onResponse, onError and onRetry queue the calls of the
+// Metrics of the application for the observation goroutine: a method that
+// does not return normally is stopped there and logged.
 func (c *Client) onRequest(method, path string) {
-	defer callback.Rescue(c.log, "Metrics.OnRequest")
-	c.metrics.OnRequest(method, path)
+	c.obs.Do(func() {
+		defer callback.Rescue(c.log, "Metrics.OnRequest")
+		c.metrics.OnRequest(method, path)
+	})
 }
 
 func (c *Client) onResponse(method, path string, status int, d time.Duration) {
-	defer callback.Rescue(c.log, "Metrics.OnResponse")
-	c.metrics.OnResponse(method, path, status, d)
+	c.obs.Do(func() {
+		defer callback.Rescue(c.log, "Metrics.OnResponse")
+		c.metrics.OnResponse(method, path, status, d)
+	})
 }
 
 func (c *Client) onError(method, path string, d time.Duration, err error) {
-	defer callback.Rescue(c.log, "Metrics.OnError")
-	c.metrics.OnError(method, path, d, err)
+	c.obs.Do(func() {
+		defer callback.Rescue(c.log, "Metrics.OnError")
+		c.metrics.OnError(method, path, d, err)
+	})
 }
 
 func (c *Client) onRetry(am AttemptMetrics, method, path string, attempt int, err error, wait time.Duration) {
-	defer callback.Rescue(c.log, "AttemptMetrics.OnRetry")
-	am.OnRetry(method, path, attempt, err, wait)
+	c.obs.Do(func() {
+		defer callback.Rescue(c.log, "AttemptMetrics.OnRetry")
+		am.OnRetry(method, path, attempt, err, wait)
+	})
+}
+
+// DroppedObservations returns the log records and Metrics calls the client
+// dropped because observeQueue (64) of them already waited for the
+// observation goroutine. Since v0.18.0.
+func (c *Client) DroppedObservations() uint64 { return c.obs.Dropped() }
+
+// AbandonedCallbacks returns the calls of Config.RetryPolicy that the
+// client stopped waiting for and that have not returned yet. Since
+// v0.18.0.
+func (c *Client) AbandonedCallbacks() int { return int(c.abandoned.Load()) }
+
+// AbandonedTotal returns every call of Config.RetryPolicy the client
+// stopped waiting for, since it was made. Since v0.18.0.
+func (c *Client) AbandonedTotal() uint64 { return c.abandonedTotal.Load() }
+
+// libraryPolicy reports whether p is a RetryPolicy of the library, which
+// runs no code of the application and is called on the goroutine of the
+// call.
+func libraryPolicy(p ieee20305.RetryPolicy) bool {
+	switch p.(type) {
+	case ieee20305.ExponentialBackoff, *ieee20305.ExponentialBackoff:
+		return true
+	}
+	return p == ieee20305.NoRetry()
+}
+
+// shouldRetry asks the RetryPolicy whether to send the request again
+// after the failure err of attempt (see Config.RetryPolicy).
+func (c *Client) shouldRetry(ctx context.Context, attempt int, err error) (bool, time.Duration) {
+	if libraryPolicy(c.retry) {
+		return c.retry.ShouldRetry(attempt, err)
+	}
+	type answer struct {
+		retry  bool
+		wait   time.Duration
+		failed *callback.Error
+	}
+	var (
+		mu                  sync.Mutex
+		returned, abandoned bool
+		result              answer
+	)
+	done := make(chan struct{})
+	go func() {
+		var a answer
+		finished := false
+		defer func() {
+			if !finished {
+				a = answer{failed: &callback.Error{Callback: "RetryPolicy.ShouldRetry", Value: "runtime.Goexit"}}
+			}
+			mu.Lock()
+			result, returned = a, true
+			if abandoned {
+				c.abandoned.Add(-1)
+			}
+			mu.Unlock()
+			close(done)
+		}()
+		a.failed = callback.Try("RetryPolicy.ShouldRetry", func() { a.retry, a.wait = c.retry.ShouldRetry(attempt, err) })
+		finished = true
+	}()
+	t := time.NewTimer(retryPolicyWait)
+	defer t.Stop()
+	select {
+	case <-done:
+	case <-t.C:
+	case <-ctx.Done():
+	}
+	// The answer counts if the policy returned, whichever came first.
+	mu.Lock()
+	if !returned {
+		abandoned = true
+		c.abandoned.Add(1)
+		c.abandonedTotal.Add(1)
+	}
+	a, gone := result, abandoned
+	mu.Unlock()
+	if gone {
+		c.log.Warnf("RetryPolicy.ShouldRetry has not answered within %v: the request is not sent again", retryPolicyWait)
+		return false, 0
+	}
+	if a.failed != nil {
+		callback.Report(c.log, a.failed)
+		return false, 0
+	}
+	return a.retry, a.wait
 }
 
 // attempts sends a request, again as the RetryPolicy says.
@@ -447,7 +590,7 @@ func (c *Client) attempts(ctx context.Context, method string, u *url.URL, data [
 		if err == nil || !idempotent {
 			return resp, out, err
 		}
-		retry, wait := c.retry.ShouldRetry(attempt, err)
+		retry, wait := c.shouldRetry(ctx, attempt, err)
 		if !retry {
 			return nil, nil, err
 		}
