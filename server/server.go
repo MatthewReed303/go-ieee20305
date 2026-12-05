@@ -324,13 +324,18 @@ type Stats struct {
 	// the server wrote that EventMetrics was not told of: it had not taken
 	// the 256 before them yet. Since v0.12.0.
 	DroppedEventTransitions uint64
+	// EventStatusWriteTimeouts counts the writes of the status of an event
+	// that did not finish within 30 s: the reservation of the event stayed
+	// held, or the Store did not return. Each was tried again, unless a
+	// later transition of its event replaced it. Since v0.16.0.
+	EventStatusWriteTimeouts uint64
 }
 
 // Stats returns the counters of s.
 func (s *Server) Stats() Stats {
 	return Stats{RefusedResources: s.refused.Load(), TrimmedResources: s.trimmed.Load(),
 		RefusedNotificationURIs: s.uriRefused.Load(), NotificationSlotTimeouts: s.notifier.slotTimeouts.Load(),
-		DroppedEventTransitions: s.events.dropped.Load()}
+		DroppedEventTransitions: s.events.dropped.Load(), EventStatusWriteTimeouts: s.events.timeouts.Load()}
 }
 
 // deviceInfo is what the server knows of a device by its LFDI.

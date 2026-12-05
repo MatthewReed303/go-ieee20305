@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	ieee20305 "github.com/otfabric/go-ieee20305"
@@ -750,7 +751,7 @@ func TestEveryChangeWaitsWithinItsContext(t *testing.T) {
 		{"the deletion of an EndDevice", rkey{classRegistration, testLFDI.String()}, func(ctx context.Context) error {
 			return s.deleteEndDevice(ctx, &Request{Principal: device, Node: edNode})
 		}},
-		{"a Response", rkey{classList, "/rsps/1/rsp"}, func(ctx context.Context) error {
+		{"a Response", rkey{classList, "/rsps/1/rsp of device " + testLFDI.String()}, func(ctx context.Context) error {
 			_, _, err := s.storeResponse(ctx, &Request{Principal: device, Node: &Node{Href: "/rsps/1/rsp"}}, &ieee20305.Response{}, testLFDI.String(), new(later))
 			return err
 		}},
@@ -782,4 +783,76 @@ func TestEveryChangeWaitsWithinItsContext(t *testing.T) {
 		})
 		h.release()
 	}
+}
+
+// C5 and C6. A reservation is waited for reservationWait at most, whatever
+// the context of the work: a domain that stays held refuses its changes,
+// 503, and leaves no waiter behind.
+func TestAReservationWaitIsBounded(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var r reservations
+		key := rkey{classNode, "/e"}
+		_, h, err := r.reserve(context.Background(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := r.reserve(context.Background(), key)
+			done <- err
+		}()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("the wait ended before reservationWait: %v", err)
+		default:
+		}
+		time.Sleep(reservationWait)
+		synctest.Wait()
+		err = <-done
+		if !errors.Is(err, ieee20305.ErrUnavailable) || !errors.Is(err, errReservationWait) {
+			t.Errorf("after reservationWait: %v, want ErrUnavailable", err)
+		}
+		h.release()
+		r.mu.Lock()
+		left := len(r.keys)
+		r.mu.Unlock()
+		if left != 0 {
+			t.Errorf("%d reservations left", left)
+		}
+	})
+}
+
+// The resources of the devices of no record are refused before their
+// budget is reserved: a device of no record waits for no other.
+func TestAnUnrecordedDeviceWaitsForNoOne(t *testing.T) {
+	s, _ := reservationServer(t, Config{})
+	ctx := context.Background()
+	owner := security.LFDI{0x55}.String()
+	s.mu.Lock()
+	s.setDeviceLocked(owner, deviceInfo{Unrecorded: true})
+	s.mu.Unlock()
+	_, h, err := s.res.reserve(ctx, rkey{classBudget, unrecordedBudget})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.release()
+	returnsWithin(t, "the resources of a device of no record", func() {
+		forbidden := func(err error) bool {
+			return errors.Is(err, errResourceLimit) && asHTTPError(err).Status == http.StatusForbidden
+		}
+		if err := s.putPart(ctx, &Node{Href: "/x/rt", Resource: "ReadingType", Value: &ieee20305.ReadingType{}, Owner: owner}, true); !forbidden(err) {
+			t.Errorf("a part: %v, want 403", err)
+		}
+		if _, err := s.createItem(ctx, &Node{Href: "/x/rl", Resource: "ReadingList"}, &ieee20305.Reading{}, owner, true); !forbidden(err) {
+			t.Errorf("an item: %v, want 403", err)
+		}
+		r := &Request{Principal: Principal{Role: RoleDevice}}
+		if err := s.fits(ctx, r, owner, 1); !forbidden(err) {
+			t.Errorf("fits: %v, want 403", err)
+		}
+		if err := s.room(ctx, unrecordedBudget, 1); !forbidden(err) {
+			t.Errorf("room: %v, want 403", err)
+		}
+	})
 }

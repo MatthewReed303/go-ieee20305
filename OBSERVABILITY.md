@@ -111,7 +111,7 @@ What a limit leaves out is counted where it happens, and read on demand:
 | `Scheduler.Stats()` | the same, for one `schedule.Scheduler` |
 | `NotificationHandler.BusyAnswers()` | the notifications answered 503 at once because another of their subscription was being handled |
 | `Advertisement.WriteErrors()`, `Advertisement.DroppedLogRecords()` | the packets the transport did not write (logged one record at a time, with the count so far); the log records dropped because 16 already waited for the `Logger` |
-| `Server.Stats()` | `RefusedResources`: the resources clients were refused beyond `Config.MaxDeviceResources`. `TrimmedResources`: the items of lists clients post to that the server deleted to keep `Config.MaxListItems`. `RefusedNotificationURIs`: the notificationURIs `Config.NotificationURIAllowed` refused, at a POST or PUT and before deliveries. `NotificationSlotTimeouts`: the attempts to deliver a notification that found no slot within 30 s, of their owner's share or of `Config.NotificationWorkers` |
+| `Server.Stats()` | `RefusedResources`: the resources clients were refused beyond `Config.MaxDeviceResources`. `TrimmedResources`: the items of lists clients post to that the server deleted to keep `Config.MaxListItems`. `RefusedNotificationURIs`: the notificationURIs `Config.NotificationURIAllowed` refused, at a POST or PUT and before deliveries. `NotificationSlotTimeouts`: the attempts to deliver a notification that found no slot within 30 s, of their owner's share or of `Config.NotificationWorkers`. `EventStatusWriteTimeouts`: the writes of an event's status that did not finish within 30 s |
 
 ### A Prometheus adapter, in your code
 
@@ -196,9 +196,9 @@ reads the resource, the `Store`, the `Profile`'s codec,
 that attempt only: it is logged at Error level, reported to
 `NotificationMetrics.OnNotification` as a notification that failed, and
 the subscription stays, notified at its next change. On the goroutine
-that writes the states of the events, a `Store` that panics is logged at
-Error level and leaves the state of that transition unwritten, and the
-writer goes on with the next. Elsewhere, other code
+that writes the state of an event, a `Store` that panics or calls
+`runtime.Goexit` is logged at Error level and leaves the state of that
+transition unwritten, and the writes go on. Elsewhere, other code
 the application gives the library (a `Store`, `Hooks`, a `FlowPolicy`, a
 `RetryPolicy`, a `Clock`, a `PacketTransport`'s `ReadPacket` and
 `Close`) is not stopped: it must return. A `PacketTransport.WritePacket`

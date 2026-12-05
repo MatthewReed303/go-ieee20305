@@ -79,6 +79,7 @@ func (w *watchStore) AddMember(ctx context.Context, list, member string) error {
 	if err := w.Store.AddMember(ctx, list, member); err != nil {
 		return err
 	}
+	w.s.notifier.member(list, member, true)
 	w.s.changed(ctx, list, nil, false)
 	return nil
 }
@@ -90,6 +91,7 @@ func (w *watchStore) RemoveMember(ctx context.Context, list, member string) erro
 	if err := w.Store.RemoveMember(ctx, list, member); err != nil {
 		return err
 	}
+	w.s.notifier.member(list, member, false)
 	w.s.changed(ctx, list, nil, false)
 	return nil
 }
@@ -124,6 +126,19 @@ type notifier struct {
 
 	mu   sync.Mutex
 	subs map[string]*subscription // by href
+	// lists are the members of the lists that list subscriptions
+	// subscribe to, by href, kept from the AddMember and RemoveMember of
+	// the server: matching a change reads no store (matches).
+	lists map[string]*listMembers
+}
+
+// listMembers are the members of a list some list subscriptions subscribe
+// to (subs of them). unknown is set while they could not be read: every
+// change matches then.
+type listMembers struct {
+	subs    int
+	members map[string]struct{}
+	unknown bool
 }
 
 // notificationAttemptTimeout bounds one attempt to deliver a notification,
@@ -165,10 +180,12 @@ type subscription struct {
 
 	dirty, running bool
 	status         ieee20305.UInt8 // a cancellation to send
+	// tracked is the list whose members n.lists keeps for it, if any.
+	tracked string
 }
 
 func newNotifier(s *Server) *notifier {
-	n := &notifier{s: s, subs: map[string]*subscription{}, shares: map[string]*ownerShare{}}
+	n := &notifier{s: s, subs: map[string]*subscription{}, shares: map[string]*ownerShare{}, lists: map[string]*listMembers{}}
 	if c := s.cfg.NotificationClient; c != nil {
 		// A copy that follows no redirect: a listener's 307 or 308 would
 		// otherwise send the POST, with the server's certificate, to a
@@ -207,13 +224,8 @@ func (n *notifier) changed(ctx context.Context, href string, node *Node, deleted
 	if node != nil && node.Resource == "Subscription" {
 		n.index(ctx, node)
 	}
-	type candidate struct {
-		sub      *subscription
-		resource string
-		list     bool
-	}
-	var candidates []candidate
 	n.mu.Lock()
+	defer n.mu.Unlock()
 	if deleted {
 		for h, sub := range n.subs {
 			switch {
@@ -226,25 +238,7 @@ func (n *notifier) changed(ctx context.Context, href string, node *Node, deleted
 		}
 	}
 	for _, sub := range n.subs {
-		if sub.status == NotificationDefault {
-			candidates = append(candidates, candidate{sub, sub.resource, sub.list})
-		}
-	}
-	n.mu.Unlock()
-	// Matching reads the store: not under n.mu.
-	var matched []*subscription
-	for _, c := range candidates {
-		if n.matches(ctx, c.resource, c.list, href) {
-			matched = append(matched, c.sub)
-		}
-	}
-	if len(matched) == 0 {
-		return
-	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	for _, sub := range matched {
-		if n.subs[sub.href] == sub && sub.status == NotificationDefault {
+		if sub.status == NotificationDefault && n.matches(sub, href) {
 			sub.dirty = true
 			n.schedule(sub)
 		}
@@ -256,28 +250,104 @@ func within(href, base string) bool {
 	return href == base || strings.HasPrefix(href, strings.TrimSuffix(base, "/")+"/")
 }
 
-// matches reports whether a change of href is a change of the subscribed
-// resource: the resource itself, or an item of the list it is.
-func (n *notifier) matches(ctx context.Context, resource string, list bool, href string) bool {
-	if resource == href {
+// matches reports whether a change of href is a change of the resource
+// sub subscribes to: the resource itself, or an item of the list it is,
+// below it or a member of it (n.lists). It reads no store: a change of
+// every device is matched against every subscription. The caller holds
+// n.mu.
+func (n *notifier) matches(sub *subscription, href string) bool {
+	if sub.resource == href {
 		return true
 	}
-	if !list {
+	if !sub.list {
 		return false
 	}
-	if path.Dir(href) == resource {
+	if path.Dir(href) == sub.resource {
 		return true
 	}
-	members, err := n.s.store.Members(ctx, resource)
-	if err != nil {
-		return false
+	l := n.lists[sub.resource]
+	if l == nil || l.unknown {
+		return true
 	}
-	for _, m := range members {
-		if m.Href == href {
-			return true
+	_, ok := l.members[href]
+	return ok
+}
+
+// member notes that member was added to the list at list, or removed from
+// it.
+func (n *notifier) member(list, member string, added bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	l := n.lists[list]
+	switch {
+	case l == nil:
+	case added:
+		l.members[member] = struct{}{}
+	default:
+		delete(l.members, member)
+	}
+}
+
+// track makes n.lists keep the members of the list sub subscribes to, if
+// it is a list, and stops keeping those of the list it subscribed to
+// before. It returns the href of a list whose members are to be read
+// (readMembers). The caller holds n.mu.
+func (n *notifier) track(sub *subscription) string {
+	want := ""
+	if sub.list {
+		want = sub.resource
+	}
+	if sub.tracked == want {
+		return ""
+	}
+	n.untrack(sub)
+	if want == "" {
+		return ""
+	}
+	sub.tracked = want
+	l := n.lists[want]
+	if l == nil {
+		l = &listMembers{members: map[string]struct{}{}, unknown: true}
+		n.lists[want] = l
+	}
+	l.subs++
+	if l.unknown {
+		return want
+	}
+	return ""
+}
+
+// untrack stops keeping the members of the list of sub for it. The caller
+// holds n.mu.
+func (n *notifier) untrack(sub *subscription) {
+	if sub.tracked == "" {
+		return
+	}
+	if l := n.lists[sub.tracked]; l != nil {
+		if l.subs--; l.subs <= 0 {
+			delete(n.lists, sub.tracked)
 		}
 	}
-	return false
+	sub.tracked = ""
+}
+
+// readMembers reads the members of the list at list into n.lists, once a
+// subscription to it is indexed: on the goroutine that posts or loads the
+// subscription. The members added or removed meanwhile are kept as well;
+// one removed meanwhile may stay, and match a change of it. While they
+// cannot be read, every change matches.
+func (n *notifier) readMembers(ctx context.Context, list string) {
+	members, err := n.s.store.Members(ctx, list)
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	l := n.lists[list]
+	if l == nil || err != nil {
+		return
+	}
+	for _, m := range members {
+		l.members[m.Href] = struct{}{}
+	}
+	l.unknown = false
 }
 
 // index adds or updates the subscription of the node.
@@ -301,6 +371,11 @@ func (n *notifier) index(ctx context.Context, node *Node) {
 		n.subs[node.Href] = sub
 	}
 	sub.resource, sub.kind, sub.list, sub.uri, sub.limit, sub.owner = doc.SubscribedResource, kind, list, doc.NotificationURI, uint32(doc.Limit), node.Owner
+	if read := n.track(sub); read != "" {
+		n.mu.Unlock()
+		n.readMembers(ctx, read)
+		n.mu.Lock()
+	}
 }
 
 // drop removes sub, and stops its worker. The caller holds n.mu.
@@ -308,6 +383,7 @@ func (n *notifier) drop(sub *subscription) {
 	if n.subs[sub.href] == sub {
 		delete(n.subs, sub.href)
 	}
+	n.untrack(sub)
 	sub.stop()
 }
 

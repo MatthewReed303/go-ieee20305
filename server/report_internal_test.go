@@ -3,6 +3,7 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"testing"
@@ -47,7 +48,10 @@ func TestEventWriteFails(t *testing.T) {
 	}
 	defer func() { _ = s.Close() }()
 	f.arm(1)
-	s.events.write(schedule.Transition{Event: schedule.Event{MRID: "/derp/1/derc/1"}, From: schedule.Scheduled, To: schedule.Active})
+	written, again := s.events.contain(context.Background(), schedule.Transition{Event: schedule.Event{MRID: "/derp/1/derc/1"}, From: schedule.Scheduled, To: schedule.Active})
+	if !written || again {
+		t.Errorf("a failed write: written %v, again %v; want true, false", written, again)
+	}
 	if !f.wasHit() {
 		t.Error("the store was not asked")
 	}

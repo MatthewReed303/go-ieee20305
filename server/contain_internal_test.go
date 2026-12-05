@@ -380,7 +380,7 @@ func TestEventWriterContainsApplicationPanics(t *testing.T) {
 // holds their function. The id is not used.
 func onWorker(uint64) bool { return onStack("server.(*notifier).work") }
 
-func onWriter(uint64) bool { return onStack("server.(*events).run") }
+func onWriter(uint64) bool { return onStack("server.(*events).writeOne") }
 
 func onStack(fn string) bool {
 	buf := make([]byte, 1<<16)

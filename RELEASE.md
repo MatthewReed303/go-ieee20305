@@ -6,6 +6,69 @@ ends it, is the release's notes. Before v1.0.0 a minor release may change the
 API. From v0.5.0 the nested module tlsccm is released on its own, with its
 notes in [tlsccm/RELEASE.md](tlsccm/RELEASE.md).
 
+## v0.16.0
+
+**Date:** 2026-12-05
+**Previous release:** v0.15.0
+
+### Summary
+
+A server no longer makes one device's changes wait for another's. The
+mirrors of a device, and its Responses in a list, are reserved per
+device: a `Store` that is slow or does not return in one device's post
+holds that device only. A reservation is waited for 30 s at most,
+whatever the context of the request. The work of a post of mirror
+readings is bounded: the resources of the device are counted once per
+post, and a client's post is refused beyond 4096 items. Matching a change
+against the list subscriptions reads no store. The status of each event
+is written on a goroutine of its own, bounded to 30 s: a write held in
+the `Store` holds its event only.
+
+### Breaking
+
+gorelease against v0.15.0 reports one compatible addition (`Stats.EventStatusWriteTimeouts`). Five behaviours change:
+
+- server: **a change waits for its domain 30 s at most, then fails with `ieee20305.ErrUnavailable`** (503), whatever its context.
+  - Before: it waited as long as its context allowed; a request without a deadline waited for as long as the domain was held.
+  - Who notices: an application whose `Store` takes longer than 30 s for one change; the changes of that domain that wait behind it now get 503.
+- server: **the mirrors and readings of a device, and its Responses in a list, are reserved per device.**
+  - Before: the creations in `/mup`, or in one ResponseList, of every device waited for each other.
+  - Now: a post of a mirror reserves the device's mirrors and, when what it creates counts against `Config.MaxDeviceResources`, the device's budget, for the whole post; a Response reserves the device's Responses in that list.
+  - Who notices: nobody, unless a `Store` relied on the server to serialize the creations of different devices in one list. A `Store` must be safe for concurrent use.
+- server: **a client's post of mirror readings that would create or update more than 4096 items** (or `Config.MaxListItems`, when greater) **is refused with 413**, and stores nothing. The items are the MeterReadings, their ReadingTypes and Readings, the ReadingSets and their Readings. An operator's post is not bounded.
+  - Who notices: a device that posts more than 4096 readings at once. Beyond `Config.MaxListItems` they were trimmed after the post anyway.
+- server: **the status of an event is written on a goroutine of its own**, at most 16 at once and one at a time per event, with a context that ends after 30 s.
+  - Before: one goroutine wrote the status of every event, with `context.Background`; one `Store` call that did not return, or a reservation that stayed held, stopped every later status write.
+  - Now: a write that does not finish within 30 s frees its slot and is counted (`Stats.EventStatusWriteTimeouts`); one that failed then is tried again, unless a later transition of its event replaced it. The writes of different events may reach the `Store` and `EventMetrics` in another order than before; those of one event keep theirs. The writes log through a queue of 64 of their own.
+  - Who notices: a `Store` that counts on one writer, or code that reads the order of the transitions of different events in `EventMetrics`.
+- server: **the resources of a device the server has no record of (Unrecorded) are refused before their budget is reserved.** Before, such a request waited for any other of those devices before it was refused. The answer, 403, is the same.
+
+### Added
+
+- server: `Stats.EventStatusWriteTimeouts`.
+
+### Documentation
+
+- ARCHITECTURE.md (Events; `Store` in "Application code"), API.md (Concurrency), OBSERVABILITY.md (Counters, Callbacks), and the docs of the reservations.
+
+### Tests
+
+Each fails on v0.14.0, whose server code v0.15.0 keeps.
+
+| Row | Test | On v0.14.0 |
+|---|---|---|
+| C1 | `TestAHeldPostHoldsNoOtherDevice` (a mirror, a Response): while one device's `Store` call is held, three other devices post to the same list | the other posts do not return |
+| C1 | `TestALongMirrorPostHoldsNoOtherDevice`: the default MemStore, one device's post of 4000 readings halfway through; another device posts a mirror | the other post does not return |
+| C5 | `TestAMirrorPostCountsResourcesOnce`: a `Store` that is no OwnerCounter is read once per post to count the resources | 205 reads for 200 readings |
+| C5 | `TestAMirrorPostIsBounded` | 4096 readings are stored |
+| C5 | `TestMatchingAChangeReadsNoStore`: a post reads the store as often with 50 list subscriptions as with none | 2607 reads of list members against 7 |
+| C1, C6 | `TestAHeldStatusWriteHoldsOnlyItsEvent`: 50 events become Active while the write of another is held; the held write is counted after 30 s | no other event is written |
+| C2, C6 | `TestAStoreThatCancelsTheEventItWrites` | the write waits for itself |
+| C5, C6 | `TestAReservationWaitIsBounded` | the wait does not end |
+| C5 | `TestAnUnrecordedDeviceWaitsForNoOne` | the request waits |
+
+---
+
 ## v0.15.0
 
 **Date:** 2026-12-05

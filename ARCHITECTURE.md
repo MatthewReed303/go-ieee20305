@@ -123,12 +123,19 @@ events are never compared with each other. Its transitions write the EventStatus
 each event (Scheduled, Active, Cancelled), under the event's node lock so
 that an operator's PUT and a status change do not lose each other; a
 cancellation is never undone by a transition the scheduler queued before
-it. Three goroutines do it: one reads every transition of the scheduler
-and keeps the latest of each event still to be written (at most one per
-event, in the order the events became pending); the writer writes them;
-a third tells `EventMetrics` of each status written, through a queue of
-256 that drops (and counts, `Stats.DroppedEventTransitions`) what it has
-no room for, so that the writer never waits for an observer. An ended event keeps the status Active: IEEE 2030.5-2018 has no
+it. Goroutines of the server do it: one reads every transition of the
+scheduler and keeps the latest of each event still to be written (at
+most one per event, in the order the events became pending); the writer
+hands them to a write goroutine each, one at a time per event and 16 at
+a time in all, and waits for none of them. A write waits for its event's
+lock and calls the `Store` with a context that ends after 30 s; then its
+slot is freed, it is counted (`Stats.EventStatusWriteTimeouts`), and,
+when it did not finish, its transition is tried again unless a later one
+replaced it. A held write holds its event only. The writes log through a
+queue of 64 of their own. Another goroutine tells `EventMetrics` of each
+status written, through a queue of 256 that drops (and counts,
+`Stats.DroppedEventTransitions`) what it has no room for, so that no
+write waits for an observer. An ended event keeps the status Active: IEEE 2030.5-2018 has no
 Completed. Ended events are dropped from the scheduler after
 `EventRetention`; their nodes stay in the store.
 
@@ -195,8 +202,9 @@ CONC-R01 and CONC-R02, requirement 9). "Request" is the goroutine net/http
 serves the request on, whose `http.Server` bounds how many run (the
 library admits every request it is given); "worker" is the notifier's
 goroutine of one subscription, at most `NotificationWorkers` delivering
-at once, `NotificationWorkersPerOwner` of one owner; "writer" and
-"observer" are the event goroutines (Events, above); "loop" is the agent's
+at once, `NotificationWorkersPerOwner` of one owner; "writer" is the
+goroutine of one event status write, and "observer" the goroutine of
+`EventMetrics` (Events, above); "loop" is the agent's
 goroutine of one function set; "mirror" is `Run`'s metering goroutine.
 None of them is a shared protocol path: a held callback holds its own
 request, subscription, event write or function set.
@@ -206,7 +214,7 @@ request, subscription, event write or function set.
 | `Authorizer` | authorization | request; worker for a notification | none | the server | the request's; the attempt's, which `Close` ends | its request waits; an allow after the context ended refuses (`ErrDecisionEnded`); `Close` abandons a worker in it |
 | `OnAuthorization`, `OnRequestDone`, `Metrics.OnRequest`/`OnResponse`, `Config.OnResponse`, `PeerCertificates` | observation, identity | request | none | the server | the request's | the request waits; a panic changes nothing |
 | `Hooks` (`Get`, `Create`, `Update`, `Delete`), `FlowPolicy` | data provider | request; `Get` also on a worker | none | the server, `Admin` | the request's, or the attempt's | its request waits; a `FlowPolicy` answer after the request ended is not stored; `Close` abandons a worker in a `Get` |
-| `Store` | persistence | request, worker, writer | the reservation of the domain it writes: a device's registration, a list, a device's mirrors, a budget, or a resource whose `EventStatus` the server keeps (`server/reserve.go`) | not `Admin` for that domain: with its context, `ErrConflict` at once (also for a domain before it in the order); with another context it waits for itself | the caller's, which carries the reservations; `context.Background` on the writer | holds its domain alone: a change of that domain waits within its context, then `ErrUnavailable` (503); a change of a registration it left unfinished is read back first; `Close` abandons a worker or the writer in it |
+| `Store` | persistence | request, worker, writer | the reservation of the domain it writes: a device's registration, a device's Responses in a list or the creation of the EndDeviceList, a device's mirrors, a budget, or a resource whose `EventStatus` the server keeps (`server/reserve.go`); no domain is shared by devices that do not share a budget | not `Admin` for that domain: with its context, `ErrConflict` at once (also for a domain before it in the order); with another context it waits for itself, 30 s at most | the caller's, which carries the reservations; on the writer, one that ends after 30 s | holds its domain alone: a change of that domain waits within its context and 30 s at most, then `ErrUnavailable` (503); a change of a registration it left unfinished is read back first; `Close` abandons a worker or a writer in it |
 | `Profile` (codec, `ElementName`) | data provider | request, worker, observer | none | — | — | as the code that calls it |
 | `NotificationRetry`, `NotificationURIAllowed(Context)`, `NotificationClient` and its `Transport` | policy, authorization, transport | worker; `NotificationURIAllowed(Context)` also on the request of a subscription | a slot of the owner's share and of the server's, for the `Transport` | the server | the attempt's (1 min at most), which `Close` ends | holds its subscription and its slots; `Close` abandons it, counted |
 | `NotificationMetrics` | observation | worker | none | the server, `Close` | — | holds its subscription; `Close` abandons it |

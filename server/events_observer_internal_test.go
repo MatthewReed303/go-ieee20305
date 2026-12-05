@@ -93,9 +93,11 @@ func TestABlockedEventMetricsHoldsNoStatusWrite(t *testing.T) {
 	})
 }
 
-// C6. While the writer is held in the Store, the transitions of the events
-// wait as one per event (pending), and are all written once it returns.
-func TestHeldStatusWritesWaitOnePerEvent(t *testing.T) {
+// C1 and C6. A status write held in the Store holds its event only: the
+// transitions of the other events are written meanwhile. After
+// statusWriteWait it is counted, and its slot freed; once it returns, its
+// event is written.
+func TestAHeldStatusWriteHoldsOnlyItsEvent(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := newHeldCode(onWriter)
 		s, err := New(Config{Store: heldStore{Store: NewMemStore(nil), h: h, method: "Put"}})
@@ -107,26 +109,80 @@ func TestHeldStatusWritesWaitOnePerEvent(t *testing.T) {
 		first := activeEvent(t, s, 1)
 		synctest.Wait()
 		if h.entered.Load() != 1 {
-			t.Fatalf("the Store was entered %d times on the writer, want 1", h.entered.Load())
+			t.Fatalf("the Store was entered %d times on a status write, want 1", h.entered.Load())
 		}
 		const more = 50
-		hrefs := []string{first}
+		var hrefs []string
 		for i := range more {
 			hrefs = append(hrefs, activeEvent(t, s, 2+i))
 		}
 		synctest.Wait()
-		s.events.pmu.Lock()
-		pending, order := len(s.events.pending), len(s.events.order)
-		s.events.pmu.Unlock()
-		if pending != more || order != more {
-			t.Errorf("%d transitions pending in %d places while the writer is held, want %d: one per event", pending, order, more)
+		for i, href := range hrefs {
+			if !active(t, s, href) {
+				t.Errorf("event %d is not Active while the write of another is held", i+2)
+			}
+		}
+		if n := s.Stats().EventStatusWriteTimeouts; n != 0 {
+			t.Errorf("EventStatusWriteTimeouts = %d before statusWriteWait, want 0", n)
+		}
+		time.Sleep(statusWriteWait)
+		synctest.Wait()
+		if n := s.Stats().EventStatusWriteTimeouts; n != 1 {
+			t.Errorf("EventStatusWriteTimeouts = %d after statusWriteWait, want 1", n)
 		}
 		close(h.open)
 		synctest.Wait()
-		for i, href := range hrefs {
-			if !active(t, s, href) {
-				t.Errorf("event %d is not Active once the writer was released", i+1)
+		if !active(t, s, first) {
+			t.Error("the held event is not Active once its write returned")
+		}
+	})
+}
+
+// cancellingStore cancels, in its first Put on a status write, the event
+// it writes, with a context of its own: it waits for the reservation its
+// own write holds.
+type cancellingStore struct {
+	Store
+	s    **Server
+	once *atomic.Bool
+	err  chan error
+}
+
+func (c cancellingStore) Put(ctx context.Context, n *Node) error {
+	if onWriter(0) && c.once.CompareAndSwap(false, true) {
+		c.err <- (*c.s).Admin().CancelEvent(context.Background(), n.Href, false)
+	}
+	return c.Store.Put(ctx, n)
+}
+
+// C2 and C6. A Store that, on a status write, changes the event the write
+// holds with another context waits reservationWait at most, gets
+// ErrUnavailable, and the writes go on.
+func TestAStoreThatCancelsTheEventItWrites(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var srv *Server
+		cs := cancellingStore{Store: NewMemStore(nil), s: &srv, once: new(atomic.Bool), err: make(chan error, 1)}
+		s, err := New(Config{Store: cs})
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv = s
+		defer func() { _ = s.Close() }()
+		activeEvent(t, s, 1)
+		time.Sleep(reservationWait)
+		synctest.Wait()
+		select {
+		case err := <-cs.err:
+			if !errors.Is(err, ieee20305.ErrUnavailable) || !errors.Is(err, errReservationWait) {
+				t.Errorf("CancelEvent within the write of its event: %v, want ErrUnavailable", err)
 			}
+		default:
+			t.Fatal("CancelEvent within the write of its event did not return")
+		}
+		second := activeEvent(t, s, 2)
+		synctest.Wait()
+		if !active(t, s, second) {
+			t.Error("the next event is not Active")
 		}
 	})
 }
@@ -208,9 +264,9 @@ func (s goexitStore) Put(ctx context.Context, n *Node) error {
 	return s.Store.Put(ctx, n)
 }
 
-// C10, Goexit: a Store that ends the goroutine of the writer is logged; the
-// writer goes on on a new goroutine and writes the next transition, and
-// nothing of it is left after Close.
+// C10, Goexit: a Store that ends the goroutine of a status write is
+// logged; the writer goes on and writes the next transition, and nothing
+// of it is left after Close.
 func TestEventWriterGoexit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		log := containLog{errs: make(chan string, 16)}
@@ -222,7 +278,7 @@ func TestEventWriterGoexit(t *testing.T) {
 		synctest.Wait()
 		select {
 		case entry := <-log.errs:
-			if !strings.Contains(entry, "the writer of event statuses did not return normally") {
+			if !strings.Contains(entry, "the status write of event "+first+" did not return normally (runtime.Goexit") {
 				t.Errorf("logged %q", entry)
 			}
 		default:

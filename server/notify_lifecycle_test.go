@@ -42,28 +42,35 @@ func subscribe(t *testing.T, h *harness, name, list, resource, uri string) strin
 	return hdr.Get("Location")
 }
 
+// stallingListeners answers notifications in memory: a POST to a path
+// under /stall waits for the end of its attempt, every other one is
+// answered 201. No connection is made, so the attempt timeout runs out in
+// the listener, never in a handshake.
+type stallingListeners struct{ held, released, ok atomic.Int32 }
+
+func (l *stallingListeners) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Body != nil {
+		_, _ = io.Copy(io.Discard, r.Body)
+		_ = r.Body.Close()
+	}
+	if strings.HasPrefix(r.URL.Path, "/stall") {
+		l.held.Add(1)
+		<-r.Context().Done()
+		l.released.Add(1)
+		return nil, r.Context().Err()
+	}
+	l.ok.Add(1)
+	return &http.Response{StatusCode: http.StatusCreated, Body: http.NoBody, Header: http.Header{}, Request: r}, nil
+}
+
 // The notifier bounds each attempt itself: a listener that never answers
 // holds a worker only for the attempt timeout, even with a
 // NotificationClient without Timeout, so the notifications of other
 // devices still go out.
 func TestNotificationAttemptTimeout(t *testing.T) {
 	defer server.SetNotificationAttemptTimeout(100 * time.Millisecond)()
-	var held, released, ok atomic.Int32
-	lst := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.Copy(io.Discard, r.Body)
-		if strings.HasPrefix(r.URL.Path, "/stall") {
-			held.Add(1)
-			<-r.Context().Done()
-			released.Add(1)
-			return
-		}
-		ok.Add(1)
-		w.WriteHeader(http.StatusCreated)
-	}))
-	defer lst.Close()
-	c := lst.Client()
-	c.Timeout = 0
-	cfg := server.Config{NotificationClient: c, NotificationURIAllowed: allowAll, NotificationWorkers: 1,
+	l := &stallingListeners{}
+	cfg := server.Config{NotificationClient: &http.Client{Transport: l}, NotificationURIAllowed: allowAll, NotificationWorkers: 1,
 		NotificationRetry: ieee20305.ExponentialBackoff{Initial: time.Millisecond, Attempts: 1, NoJitter: true}}
 	h := newHarness(t, cfg, "a", "b")
 	ctx := context.Background()
@@ -75,13 +82,13 @@ func TestNotificationAttemptTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	subA := subscribe(t, h, "a", edA+"/sub", edA, lst.URL+"/stall")
-	subscribe(t, h, "b", edB+"/sub", edB, lst.URL+"/ok")
+	subA := subscribe(t, h, "a", edA+"/sub", edA, "https://listener.test/stall")
+	subscribe(t, h, "b", edB+"/sub", edB, "https://listener.test/ok")
 	touch(t, h, edA)
-	waitFor(t, func() bool { return held.Load() >= 1 })
+	waitFor(t, func() bool { return l.held.Load() >= 1 })
 	touch(t, h, edB)
-	waitFor(t, func() bool { return ok.Load() >= 1 })
-	waitFor(t, func() bool { return released.Load() >= 1 })
+	waitFor(t, func() bool { return l.ok.Load() >= 1 })
+	waitFor(t, func() bool { return l.released.Load() >= 1 })
 	// The stalled attempt failed: the subscription is cancelled.
 	waitFor(t, gone(h, subA))
 }
