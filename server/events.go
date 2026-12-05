@@ -93,10 +93,10 @@ const statusWriters = 16
 
 // statusWriteWait bounds a write of an event status: the wait for its
 // event's reservation and the calls of the Store get a context that ends
-// then, and the writer counts the write out of statusWriters then, if it
-// has not returned. A write that does not finish in time is counted
+// then. A write that does not finish in time is counted
 // (Stats.EventStatusWriteTimeouts) and its transition tried again, unless
-// a later one of its event replaced it.
+// a later one of its event replaced it. A write keeps its slot of
+// statusWriters until it returns, however long that takes.
 var statusWriteWait = 30 * time.Second
 
 // eventLogQueue bounds the records of the writers that wait for the Logger.
@@ -219,8 +219,8 @@ func (e *events) written(mrid string, tr schedule.Transition, again bool) {
 // run hands the transitions to write to write goroutines (writeOne), as
 // a slot of statusWriters is free, until the scheduler or the server
 // closes. It runs no code of the application, and waits for no write: a
-// write that does not return holds its event and, for statusWriteWait at
-// most, its slot.
+// write that does not return holds its event and its slot. While every
+// slot is held, the transitions wait in pending, one per event.
 func (e *events) run(t *track.Goroutine) {
 	defer t.End()
 	for {
@@ -241,22 +241,19 @@ func (e *events) run(t *track.Goroutine) {
 // writeOne writes the status the transition tr sets, on a goroutine of its
 // own, which counts as in application code for it (t.Enter): the Store,
 // and the notifications the change schedules. Its slot is freed when it
-// returns, or after statusWriteWait. A write that ends the goroutine
+// returns (before v0.17.0, also after statusWriteWait, while the Store
+// might still run). A write that ends the goroutine
 // (runtime.Goexit) or panics is logged, and leaves the status unwritten
 // (contain).
 func (e *events) writeOne(t *track.Goroutine, tr schedule.Transition) {
 	defer t.End()
-	var free, late sync.Once
-	release := func() { free.Do(func() { <-e.slots }) }
+	var late sync.Once
 	timedOut := func() { late.Do(func() { e.timeouts.Add(1) }) }
-	timer := time.AfterFunc(statusWriteWait, func() {
-		timedOut()
-		release()
-	})
+	timer := time.AfterFunc(statusWriteWait, timedOut)
 	ended, written, again := false, false, false
 	defer func() {
 		timer.Stop()
-		release()
+		<-e.slots
 		if !ended {
 			e.failed.Add(1)
 			e.log.Errorf("the status write of event %s did not return normally (runtime.Goexit in code of the application)", tr.Event.MRID)
