@@ -26,15 +26,15 @@ var ErrNotStarted = errors.New("agent: not started")
 //
 // The functions of the application in it are called on these goroutines:
 // OnAssignments, OnFile and OnDefaultDERControl on the agent's delivery
-// goroutine, one call at a time; the Logger and Metrics.OnPoll on the
-// agent's observation goroutine; the handler of the events of a function
+// goroutine, one call at a time; the Logger, Metrics.OnPoll and
+// Metrics.OnResponse on the agent's observation goroutine; the handler of the events of a function
 // set on a goroutine of the agent, one per function set, one transition at
 // a time; Readings on another goroutine of Run. No poll and no function
 // set runs them. A poll waits up to 10 s for the OnAssignments, OnFile or
 // OnDefaultDERControl it hands over, and takes its error; one that has not
 // returned by then is logged, goes on, and its later error is logged; the
-// polls meanwhile leave it the latest value. The Logger and Metrics.OnPoll
-// are not waited for: beyond 64 waiting, records and calls are dropped and
+// polls meanwhile leave it the latest value. The Logger, Metrics.OnPoll
+// and Metrics.OnResponse are not waited for: beyond 64 waiting, records and calls are dropped and
 // counted (DroppedObservations). The next transition and the Responses of
 // a function set wait for its handler, the next post of readings for
 // Readings. Close does not wait for any of them (see Close and
@@ -204,7 +204,7 @@ type Agent struct {
 	// goroutines are the agent's own: the event loops, the lanes and
 	// Run's mirror (see Close).
 	goroutines track.Goroutines
-	// obs runs the Logger and Metrics.OnPoll, deliveries OnAssignments,
+	// obs runs the Logger and Metrics.OnPoll and OnResponse, deliveries OnAssignments,
 	// OnFile and OnDefaultDERControl (newLanes).
 	obs, deliveries *lane.Lane
 }

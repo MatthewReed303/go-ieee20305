@@ -572,7 +572,7 @@ const maxPending = 1000
 // harmless).
 func (a *Agent) postResponse(ctx context.Context, r pendingResponse) error {
 	_, err := a.c.Post(ctx, r.href, r.doc)
-	a.cfg.Metrics.OnResponse(r.fs, r.status, err)
+	a.obs.Do(func() { a.cfg.Metrics.OnResponse(r.fs, r.status, err) })
 	if err != nil {
 		if rejected(err) {
 			a.log.Warnf("the server refused a Response to %s, dropped: %v", r.href, err)

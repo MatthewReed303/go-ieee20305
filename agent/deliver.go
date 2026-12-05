@@ -12,8 +12,8 @@ import (
 	"github.com/otfabric/go-ieee20305/internal/lane"
 )
 
-// observeQueue bounds the log records and Metrics.OnPoll calls that wait
-// for the agent's observation goroutine; beyond it they are dropped and
+// observeQueue bounds the log records and Metrics.OnPoll and OnResponse
+// calls that wait for the agent's observation goroutine; beyond it they are dropped and
 // counted (DroppedObservations).
 const observeQueue = 64
 
@@ -25,13 +25,13 @@ const observeQueue = 64
 var pollCallbackWait = 10 * time.Second
 
 // newLanes starts the agent's two lanes: the observation lane runs its
-// Logger and Metrics.OnPoll, the delivery lane OnAssignments, OnFile and
+// Logger and Metrics.OnPoll and OnResponse, the delivery lane OnAssignments, OnFile and
 // OnDefaultDERControl. Neither Run's loop nor a function set's goroutine
 // runs them.
 func (a *Agent) newLanes(inner ieee20305.Logger) {
 	start := func() lane.Worker { return a.goroutines.Start() }
 	a.obs = lane.New(lane.Options{Size: observeQueue, Start: start, OnGoexit: func() {
-		inner.Errorf("the Logger or Metrics.OnPoll did not return normally (runtime.Goexit): its record is lost")
+		inner.Errorf("the Logger, Metrics.OnPoll or Metrics.OnResponse did not return normally (runtime.Goexit): its record is lost")
 	}})
 	// One call of each kind at most is queued or running (await).
 	a.deliveries = lane.New(lane.Options{Size: 3, Start: start})
@@ -44,7 +44,8 @@ func (a *Agent) closeLanes() {
 	a.deliveries.Close()
 }
 
-// DroppedObservations returns the log records and Metrics.OnPoll calls
+// DroppedObservations returns the log records and Metrics.OnPoll and
+// OnResponse (since v0.17.0) calls
 // the agent dropped because observeQueue (64) of them already waited for
 // the Logger or the Metrics, or because the agent was closed (since
 // v0.17.0). Since v0.15.0.
