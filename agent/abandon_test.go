@@ -44,11 +44,13 @@ func (t fakeTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 // newBubbleAgent is newTestAgent over fakeTransport.
 func newBubbleAgent(t *testing.T, f *fakeServer, cfg Config) *Agent {
 	t.Helper()
-	c, err := client.New(client.Config{Server: "https://fake.example", HTTPClient: &http.Client{Transport: fakeTransport{f}}})
-	if err != nil {
-		t.Fatal(err)
+	if cfg.Client == nil {
+		c, err := client.New(client.Config{Server: "https://fake.example", HTTPClient: &http.Client{Transport: fakeTransport{f}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Client = c
 	}
-	cfg.Client = c
 	var lfdi security.LFDI
 	for i := range lfdi {
 		lfdi[i] = byte(i + 1)

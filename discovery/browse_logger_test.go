@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/otfabric/go-ieee20305/internal/dnsmsg"
 	"github.com/otfabric/go-ieee20305/internal/lane"
@@ -65,6 +66,22 @@ func (h *heldLogger) Infof(string, ...any)  { h.hold() }
 func (h *heldLogger) Warnf(string, ...any)  { h.hold() }
 func (h *heldLogger) Errorf(string, ...any) { h.hold() }
 
+// noAbandonedBrowsing waits, in real time and for 10 s at most, until the
+// goroutines of the browsers of earlier tests have left their transport
+// and Logger: BrowseAbandonedCallbacks counts those of every Browse, and
+// a test that checks it in a synctest bubble cannot wait for goroutines
+// outside it.
+func noAbandonedBrowsing(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for BrowseAbandonedCallbacks() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("BrowseAbandonedCallbacks = %d after the earlier tests", BrowseAbandonedCallbacks())
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 // C1, C4, C8. A Logger of Browse that blocks while the queries cannot be
 // written: the responses are still read and the services delivered, the
 // records beyond browseLogQueue are dropped and counted
@@ -74,6 +91,7 @@ func (h *heldLogger) Errorf(string, ...any) { h.hold() }
 // on the goroutines that write the queries and read the responses, and
 // the channel was not closed while it blocked.
 func TestBrowseLoggerThatBlocksHoldsNoBrowsing(t *testing.T) {
+	noAbandonedBrowsing(t)
 	synctest.Test(t, func(t *testing.T) {
 		tr := &failingWrites{in: make(chan packet, 64), closed: make(chan struct{})}
 		lg := &heldLogger{entered: make(chan struct{}), open: make(chan struct{})}

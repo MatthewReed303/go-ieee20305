@@ -11,11 +11,15 @@ import "time"
 // path is the path of the request, an href of the server; aggregate it
 // (by WADL resource, say) before using it as a label.
 //
-// The methods are called synchronously from the goroutines of the calls:
-// they must be safe for concurrent use, quick, and must not block. A
-// method that does not return normally is stopped there: the client logs
-// that at Error level with the stack, and the call goes on as if the
-// method had returned. Embed NopMetrics to implement only some.
+// The methods are called on the client's observation goroutine, one at a
+// time and in order, with the Logger: the call of the client queues them
+// and does not wait. observeQueue (64) calls and records wait at most; one
+// that finds them all waiting is dropped and counted
+// (Client.DroppedObservations). A method may thus run after the call of
+// the client returned. A method that does not return normally is stopped
+// there, and the client logs that at Error level with the stack. Embed
+// NopMetrics to implement only some. Before v0.18.0 the methods ran on the
+// goroutine of the call, which waited for them.
 type Metrics interface {
 	OnRequest(method, path string)
 	OnResponse(method, path string, status int, d time.Duration)

@@ -175,9 +175,24 @@ to C7, C9 and C12 are n/a: the transport has no API of the advertisement
 to call but `Close`, no reservation, no late result, no store, and
 nothing optional.
 
-`client.Client` (its `Metrics` and `Logger`): C8 and C10
+`client.Client` (its `Metrics`, `Logger` and `RetryPolicy`): C1 and C8
+`TestCallsGoOnWhileMetricsAndLoggerBlock` (the calls go on; records and
+calls beyond 64 are dropped and counted), and in `agent`
+`TestPollsGoOnWhileTheClientMetricsBlock` (an agent's polls go on); C1
+and C6 `TestARetryPolicyThatDoesNotAnswerIsAbandoned` (a `RetryPolicy`
+of the application is waited for 1 s at most, then abandoned and
+counted, and the request is not sent again),
+`TestARetryPolicyIsWaitedForWithinTheContext`,
+`TestARetryPolicyThatAnswersIsFollowed`; C10
 `TestMetricsDoNotReturnNormally`, `TestLoggerDoesNotReturnNormally` (one
-that panics or ends its goroutine is stopped there, and the call goes on).
+that panics or ends its goroutine is stopped there, and the call goes
+on), `TestMetricsThatEndTheirGoroutineAreReported`,
+`TestARetryPolicyThatFailsIsLogged`; C12 `TestDeviceCapabilityAndLinks`
+(none of them set); C2 to C5, C7, C9 and C11 are n/a: the client has no
+other API to call back into, no reservation, no late result that changes
+an outcome (an abandoned `RetryPolicy` answers to no one), no store and
+no `Close` (its observation goroutine runs only while calls or records
+wait for it: `TestTransient` of `internal/lane`).
 
 `schedule` (a `Scheduler`'s `Clock` and `Options.Conflicts`): C1
 `TestC01BlockingClockHoldsOnlyItsCall` (a `Now` or `AfterFunc` that blocks

@@ -140,12 +140,16 @@ type Config struct {
 	Codec                Codec        // ieee20305.StandardCodec when nil; csipaus.Codec{} for CSIP-AUS
 	UserAgent            string
 	MaxResponseBytes     int64
-	RetryPolicy          ieee20305.RetryPolicy // NoRetry when nil
+	RetryPolicy          ieee20305.RetryPolicy // NoRetry when nil; one of the application is waited for 1 s at most
 	RetryPOST            bool                  // retry POSTs too (the server deduplicates)
-	Metrics              Metrics
-	Logger               ieee20305.Logger
+	Metrics              Metrics               // on the client's observation goroutine
+	Logger               ieee20305.Logger      // on the client's observation goroutine
 	MaxListItems         uint32 // the most items Iterate reads; 100000 when zero
 }
+
+func (c *Client) DroppedObservations() uint64 // log records and Metrics calls dropped: 64 already waited
+func (c *Client) AbandonedCallbacks() int     // calls of a RetryPolicy the client stopped waiting for, still running
+func (c *Client) AbandonedTotal() uint64      // every call of a RetryPolicy the client stopped waiting for
 ```
 
 ### Resources
@@ -451,11 +455,15 @@ See [tlsccm/README.md](tlsccm/README.md).
   goroutines: make them safe for concurrent use, and return quickly.
 - `Logger` and `Metrics` implementations are called from many goroutines:
   they must be safe for concurrent use and must not block. An agent calls
-  its `Logger`, `Metrics.OnPoll` and `Metrics.OnResponse`, and an
-  advertisement and a browser their `Logger`, on a goroutine of their own,
-  and drops and counts what finds the queue full
-  (`Agent.DroppedObservations`, `Advertisement.DroppedLogRecords`,
-  `BrowseDroppedLogRecords`). An agent reads its `Clock` on a goroutine of
+  its `Logger`, `Metrics.OnPoll` and `Metrics.OnResponse`, a client its
+  `Logger` and `Metrics`, and an advertisement and a browser their
+  `Logger`, on a goroutine of their own, and drops and counts what finds
+  the queue full (`Agent.DroppedObservations`,
+  `Client.DroppedObservations`, `Advertisement.DroppedLogRecords`,
+  `BrowseDroppedLogRecords`). A client waits for a `RetryPolicy` of the
+  application 1 s at most, then abandons and counts it
+  (`Client.AbandonedCallbacks`, `Client.AbandonedTotal`) and does not send
+  the request again. An agent reads its `Clock` on a goroutine of
   its own, and a server's event timer reads no clock of the application.
 - An agent calls `OnAssignments`, `OnFile` and `OnDefaultDERControl` on its
   delivery goroutine; a poll waits up to 10 s for each.

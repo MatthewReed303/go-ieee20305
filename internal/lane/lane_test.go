@@ -189,3 +189,41 @@ func (r *records) Debugf(f string, a ...any) { r.add(f, a...) }
 func (r *records) Infof(f string, a ...any)  { r.add(f, a...) }
 func (r *records) Warnf(f string, a ...any)  { r.add(f, a...) }
 func (r *records) Errorf(f string, a ...any) { r.add(f, a...) }
+
+// A Transient lane has a goroutine only while calls are queued: none
+// before the first, none once they have run, a new one for the next. The
+// calls keep their order and the bound; a Goexit is reported, and Close
+// and Stop of an idle lane return at once.
+func TestTransient(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &counter{}
+		var exits atomic.Int32
+		l := New(Options{Size: 2, Start: c.start, Transient: true, OnGoexit: func() { exits.Add(1) }})
+		if live, _, starts := c.get(); live != 0 || starts != 0 {
+			t.Fatalf("a new Transient lane: %d goroutines, %d started", live, starts)
+		}
+		open := make(chan struct{})
+		var got []int
+		l.Do(func() { <-open; got = append(got, 0) })
+		synctest.Wait()
+		for i := 1; i <= 3; i++ {
+			l.Do(func() { got = append(got, i) })
+		}
+		close(open)
+		synctest.Wait()
+		if live, _, starts := c.get(); live != 0 || starts != 1 || fmt.Sprint(got) != "[0 1 2]" || l.Dropped() != 1 {
+			t.Fatalf("after the calls: %d goroutines, %d started, ran %v, dropped %d", live, starts, got, l.Dropped())
+		}
+		l.Do(func() { runtime.Goexit() })
+		l.Do(func() { got = append(got, 4) })
+		synctest.Wait()
+		if live, _, starts := c.get(); live != 0 || starts != 3 || exits.Load() != 1 || fmt.Sprint(got) != "[0 1 2 4]" {
+			t.Fatalf("after a Goexit: %d goroutines, %d started, %d reported, ran %v", live, starts, exits.Load(), got)
+		}
+		l.Stop()
+		l.Close()
+		if l.Do(func() {}) {
+			t.Error("Do after Close queued its call")
+		}
+	})
+}

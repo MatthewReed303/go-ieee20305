@@ -93,6 +93,12 @@ type Client struct {
 
 	// retryPOST is Config.RetryPOST.
 
+	// obs runs the Logger and Metrics, with a goroutine only while calls
+	// wait for it.
+
+	// abandoned counts the calls of RetryPolicy the client stopped waiting
+	// for that have not returned; abandonedTotal all it stopped waiting for.
+
 }
 ```
 
@@ -105,6 +111,22 @@ func New(cfg Config) (*Client, error)
 ```
 
 New returns a Client for cfg.
+
+#### func (Client) AbandonedCallbacks
+
+```go
+func (c *Client) AbandonedCallbacks() int
+```
+
+AbandonedCallbacks returns the calls of Config.RetryPolicy that the client stopped waiting for and that have not returned yet. Since v0.18.0.
+
+#### func (Client) AbandonedTotal
+
+```go
+func (c *Client) AbandonedTotal() uint64
+```
+
+AbandonedTotal returns every call of Config.RetryPolicy the client stopped waiting for, since it was made. Since v0.18.0.
 
 #### func (Client) Codec
 
@@ -129,6 +151,14 @@ func (c *Client) DeviceCapability(ctx context.Context) (*ieee20305.DeviceCapabil
 ```
 
 DeviceCapability retrieves the server's DeviceCapability resource, the root of its resources.
+
+#### func (Client) DroppedObservations
+
+```go
+func (c *Client) DroppedObservations() uint64
+```
+
+DroppedObservations returns the log records and Metrics calls the client dropped because observeQueue (64) of them already waited for the observation goroutine. Since v0.18.0.
 
 #### func (Client) Fetch
 
@@ -303,6 +333,17 @@ type Config struct {
 	// ieee20305.NoRetry() when nil; ieee20305.ExponentialBackoff{} retries
 	// what may succeed (unavailable, 5xx, timeout) a few times. GET, HEAD,
 	// PUT and DELETE are retried; POST only with RetryPOST.
+	//
+	// A RetryPolicy of the application (not NoRetry or an
+	// ExponentialBackoff) is called on a goroutine of its own, and the
+	// call waits for its answer retryPolicyWait (1 s) at most, and no
+	// longer than its context. One that has not answered by then is
+	// abandoned and counted (AbandonedCallbacks while it runs,
+	// AbandonedTotal), and the default applies: the request is not sent
+	// again, and the call returns its error. One that panics or ends its
+	// goroutine is logged, and the default applies too. Before v0.18.0 it
+	// ran on the goroutine of the call, which waited for it, and a panic
+	// reached the caller.
 	RetryPolicy ieee20305.RetryPolicy
 	// RetryPOST lets RetryPolicy retry POSTs too. A POST whose answer is
 	// lost may have taken effect: send it again only to a server that
@@ -310,10 +351,15 @@ type Config struct {
 	// Responses and mirrors).
 	RetryPOST bool
 	// Metrics receives the client's requests, to count and time them; none
-	// when nil.
+	// when nil. It runs on the client's observation goroutine (see
+	// Metrics).
 	Metrics Metrics
 	// Logger receives the client's log (see ieee20305.Logger): a Debug
-	// line per request. None when nil.
+	// line per request. None when nil. It runs on the client's observation
+	// goroutine, with Metrics: observeQueue (64) records and calls wait
+	// for it, and one that finds them all waiting is dropped and counted
+	// (DroppedObservations). Before v0.18.0 the Logger and Metrics ran on
+	// the goroutine of the call, which waited for them.
 	Logger ieee20305.Logger
 	// MaxListItems limits the items Iterate and Walk read of one list, as
 	// a list could claim to have any number: 100000 when zero.
@@ -371,7 +417,7 @@ type Metrics interface {
 
 Metrics receives the requests of a client, to count and time them: set it as Config.Metrics. Each method is called once per call of the client (a Get, a Post, ...), whatever its retries: OnRequest when it starts, and OnResponse or OnError when it ends, with its duration including retries. path is the path of the request, an href of the server; aggregate it (by WADL resource, say) before using it as a label.
 
-The methods are called synchronously from the goroutines of the calls: they must be safe for concurrent use, quick, and must not block. A method that does not return normally is stopped there: the client logs that at Error level with the stack, and the call goes on as if the method had returned. Embed NopMetrics to implement only some.
+The methods are called on the client's observation goroutine, one at a time and in order, with the Logger: the call of the client queues them and does not wait. observeQueue (64) calls and records wait at most; one that finds them all waiting is dropped and counted (Client.DroppedObservations). A method may thus run after the call of the client returned. A method that does not return normally is stopped there, and the client logs that at Error level with the stack. Embed NopMetrics to implement only some. Before v0.18.0 the methods ran on the goroutine of the call, which waited for them.
 
 ### type MetricsExtensions
 
