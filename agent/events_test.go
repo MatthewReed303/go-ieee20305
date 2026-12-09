@@ -11,6 +11,7 @@ import (
 	"time"
 
 	ieee20305 "github.com/otfabric/go-ieee20305"
+	"github.com/otfabric/go-ieee20305/csipaus"
 	"github.com/otfabric/go-ieee20305/schedule"
 )
 
@@ -312,5 +313,24 @@ func TestResponseError(t *testing.T) {
 	}
 	if e := (&ResponseError{Status: schedule.ResponseRejectedNotApplicable}); e.Unwrap() != nil || e.Error() != "agent: answered with Response status 254" {
 		t.Errorf("%v", e)
+	}
+}
+
+// TestPricingOfAProfile: the TariffProfile of a profile (CSIP-AUS) is a
+// pricing program as the base document is; what is no TariffProfile is not.
+func TestPricingOfAProfile(t *testing.T) {
+	ctx := context.Background()
+	for _, v := range []any{&ieee20305.TariffProfile{Primacy: 2}, &csipaus.TariffProfile{TariffProfile: ieee20305.TariffProfile{Primacy: 2}}} {
+		if l, _, ok, err := eventSets[Pricing].events(ctx, nil, v); l != nil || !ok || err != nil {
+			t.Errorf("%T: %v %v %v", v, l, ok, err)
+		}
+	}
+	for _, v := range []any{(*ieee20305.TariffProfile)(nil), (*csipaus.TariffProfile)(nil), &ieee20305.DERProgram{}, struct{ TariffProfile int }{}, 42} {
+		if _, _, ok, _ := eventSets[Pricing].events(ctx, nil, v); ok {
+			t.Errorf("%T is a pricing program", v)
+		}
+	}
+	if p, ok := tariffProfile(&struct{ TariffProfile string }{}); ok || p != nil {
+		t.Error("a field of another type is no TariffProfile")
 	}
 }
