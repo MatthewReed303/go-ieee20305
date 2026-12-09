@@ -169,6 +169,7 @@ func clientScenario(t *testing.T, img string, caps capabilities, version, fx str
 
 	run("poll-controls", func(t *testing.T) {
 		checkControls(ctx, t, c, ed, f)
+		t.Run("active", func(t *testing.T) { checkActiveControls(ctx, t, c, ed, f) })
 		// The agent of this module, on the same device: it starts, and
 		// schedules the fixture's control that applies now.
 		a, err := agent.New(agent.Config{Client: c, Identity: id, PIN: f.Device.PIN, VerifyPIN: true})
@@ -411,6 +412,51 @@ func checkControls(ctx context.Context, t *testing.T, c *client.Client, ed *ieee
 				t.Errorf("program %q has no control %q (%v for %d s)", want.Description, wc.Description, wc.Base, wc.Duration)
 			}
 		}
+	}
+}
+
+// checkActiveControls checks the ActiveDERControlList of every program that
+// links one: it lists the fixture's control that starts now, and nothing
+// whose interval does not hold the present. A server that links none is
+// skipped: the link is optional (IEEE 2030.5-2018, DERProgram).
+func checkActiveControls(ctx context.Context, t *testing.T, c *client.Client, ed *ieee20305.EndDevice, f fixture) {
+	t.Helper()
+	served := programs(ctx, t, c, ed)
+	checked := 0
+	for _, want := range f.DERPrograms {
+		sp, ok := served[want.Description]
+		if !ok || sp.prog.ActiveDERControlListLink == nil {
+			continue
+		}
+		checked++
+		var active []servedControl
+		err := c.Iterate(ctx, sp.prog.ActiveDERControlListLink.Href, 50, func(it any) error {
+			if dc, ok := controlOf(it); ok {
+				active = append(active, dc)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("program %q: ActiveDERControlList: %v", want.Description, err)
+		}
+		now := time.Now().Unix()
+		for _, dc := range active {
+			// A minute of slack for the clocks of the two ends.
+			if dc.start > now+60 || dc.start+int64(dc.duration) < now-60 {
+				t.Errorf("program %q lists as active the control %X of %d for %d s", want.Description, []byte(dc.mrid), dc.start, dc.duration)
+			}
+		}
+		for _, wc := range want.Controls {
+			if wc.Start != 0 {
+				continue
+			}
+			if _, ok := find(active, wc); !ok {
+				t.Errorf("program %q does not list its control %q, which starts now, as active (%d listed)", want.Description, wc.Description, len(active))
+			}
+		}
+	}
+	if checked == 0 {
+		t.Skip("SKIP_UNSUPPORTED: no program links an ActiveDERControlList")
 	}
 }
 

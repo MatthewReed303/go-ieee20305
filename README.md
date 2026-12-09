@@ -345,9 +345,9 @@ cloned or built here. Fixtures come from the images; the scenarios and
 assertions live in this repository.
 
 This version is qualified against
-[ieee20305-interop v0.4.1](https://github.com/otfabric/ieee20305-interop/releases/tag/v0.4.1)
-(container contract 0.3: Envoy v2.5.0, GridAPPS-D server v0.19.0 and client
-v0.1.0, py20305 v0.16.2, EPRI client v0.2.11). The images are pinned by
+[ieee20305-interop v0.4.5](https://github.com/otfabric/ieee20305-interop/releases/tag/v0.4.5)
+(container contract 0.3: Envoy v2.6.0, GridAPPS-D server v0.20.0 and client
+v0.1.0, py20305 v1.2.0, EPRI client v0.2.11). The images are pinned by
 digest in `interop/images.go` and the Interop workflow, which runs on every
 push and pull request. To test another build, set
 `IEEE20305_INTEROP_ENVOY_IMAGE`, `IEEE20305_INTEROP_GRIDAPPSD_IMAGE`,

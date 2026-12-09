@@ -2,7 +2,7 @@
 
 What go-ieee20305 implements, how it is tested, and how far each
 implementation of [ieee20305-interop](https://github.com/otfabric/ieee20305-interop)
-(v0.4.1, container contract 0.3) goes with it.
+(v0.4.5, container contract 0.3) goes with it.
 
 - **Server** and **Client / agent**: the packages `server` and `client`,
   `agent`.
@@ -50,6 +50,7 @@ every row marked tested names an interop operation the suite runs.
 | **Distributed energy resources** | | | | | | | | | |
 | DERProgram and DERControl events: schedule, primacy, supersede, cancel | ✅ | ✅ | `TestDERControlLifecycle`, `TestDERControlCancelAndSupersede` | ✅ tested | ✅ tested | ✅ tested | ✅ tested | ✅ tested | `poll-controls` |
 | DefaultDERControl | ✅ | ✅ | `TestDefaultDERControlAndCurrentProgram` | ✅ tested | ✅ tested | ✅ tested | ✅ tested | — | `poll-controls` |
+| ActiveDERControlList (the controls active now) | ✅ | ✅ | `TestDERControlLifecycle` | ✅ tested | ✅ tested | · | · | · | `active` |
 | DERCurve | ✅ | ✅ | `TestDERCurves` | · | ◐ ³ | ✅ | · | · | |
 | DERCapability, DERSettings, DERStatus, DERAvailability | ✅ | ✅ | `TestDefaultDERControlAndCurrentProgram` | ✅ tested | — ⁴ | ✅ tested | ✅ tested | · | `put-der` |
 | Responses to events (DERControlResponse) | ✅ | ✅ | `TestResponseDeduplication`, `TestEventFunctionSets` | ✅ tested | ✅ tested | ✅ tested | ✅ tested | ⚠ bug ⁵ | `respond` |
