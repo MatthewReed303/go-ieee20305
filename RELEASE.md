@@ -6,6 +6,30 @@ ends it, is the release's notes. Before v1.0.0 a minor release may change the
 API. From v0.5.0 the nested module tlsccm is released on its own, with its
 notes in [tlsccm/RELEASE.md](tlsccm/RELEASE.md).
 
+## v0.18.1
+
+**Date:** unreleased
+**Previous release:** v0.18.0
+
+### Summary
+
+An agent under the CSIP-AUS profile reads its tariffs: the pricing
+function set took only the base TariffProfile, and the CSIP-AUS codec
+decodes a TariffProfileList into `*csipaus.TariffProfile`, so every tariff
+of a CSIP-AUS server was skipped and `OnTimeTariffInterval` never called.
+
+### Fixed
+
+- agent: pricing takes a TariffProfile a profile's document embeds
+  (`csipaus.TariffProfile`), as the scheduler already takes the events
+  of a profile. Regression test: `TestPricingOfAProfile` failed on
+  v0.18.0 with "*csipaus.TariffProfile: [] false <nil>"; with an agent of
+  the CSIP-AUS profile against ANU's Envoy (ieee20305-interop v0.4.4,
+  csip-aus fixture) the active import and export intervals and their
+  prices now reach `OnTimeTariffInterval`, where none did.
+
+---
+
 ## v0.18.0
 
 **Date:** 2026-12-05
