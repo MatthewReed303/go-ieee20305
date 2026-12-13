@@ -14,6 +14,7 @@ import (
 	"github.com/otfabric/go-ieee20305/csipaus"
 	"github.com/otfabric/go-ieee20305/csipaus/csipclient"
 	"github.com/otfabric/go-ieee20305/csipaus/csipserver"
+	examples "github.com/otfabric/go-ieee20305/internal/examples/ieee20305"
 	"github.com/otfabric/go-ieee20305/schedule"
 	"github.com/otfabric/go-ieee20305/server"
 )
@@ -160,4 +161,98 @@ func TestCSIPClientErrors(t *testing.T) {
 	if err := csipserver.SetDefaultLimits(ctx, env.srv.Admin(), "/nope", csipaus.Limits{}); err == nil {
 		t.Error("SetDefaultLimits of no program")
 	}
+}
+
+// A CSIP-AUS agent follows its tariffs: its codec decodes the
+// TariffProfileList into csipaus.TariffProfile, which the pricing function
+// set takes as it takes IEEE 2030.5's.
+func TestCSIPAUSPricing(t *testing.T) {
+	var mu sync.Mutex
+	var responses []uint8
+	env := newEnv(t, csipserver.Configure(server.Config{
+		OnResponse: func(_ context.Context, _ string, r any) {
+			if p, ok := r.(*ieee20305.PriceResponse); ok {
+				mu.Lock()
+				defer mu.Unlock()
+				responses = append(responses, uint8(*p.Status))
+			}
+		},
+	}))
+	ctx := context.Background()
+	a := env.srv.Admin()
+	for _, root := range []struct{ resource, href string }{{"TariffProfileList", "/tp"}, {"ResponseSetList", "/rsps"}} {
+		if err := a.Root(ctx, root.resource, root.href, a.Document(root.resource)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	set, err := a.Create(ctx, "/rsps", &ieee20305.ResponseSet{}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dev := env.pki.device(t, "inverter")
+	lfdi := client.IdentityOf(dev.Leaf).LFDI
+	if _, err := a.ProvisionDevice(ctx, server.DeviceSpec{LFDI: lfdi, Register: true}); err != nil {
+		t.Fatal(err)
+	}
+	fsa, err := a.AssignFSA(ctx, lfdi, &ieee20305.FunctionSetAssignments{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.NewList(ctx, "TariffProfileList", fsa+"/tp", fsa, "TariffProfileListLink", lfdi.String()); err != nil {
+		t.Fatal(err)
+	}
+	tp, err := a.Create(ctx, "/tp", &csipaus.TariffProfile{TariffProfile: ieee20305.TariffProfile{Primacy: 1}}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.AddMember(ctx, fsa+"/tp", tp); err != nil {
+		t.Fatal(err)
+	}
+	rc, err := a.Create(ctx, tp+"/rc", examples.RateComponent(0), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tti := examples.TimeTariffInterval(0)
+	tti.RandomizeStart, tti.RandomizeDuration = nil, nil
+	tti.MRID = ieee20305.MRIDType{7}
+	tti.Interval = ieee20305.DateTimeInterval{Start: ieee20305.TimeType(time.Now().Unix()), Duration: 3600}
+	tti.CreationTime = ieee20305.TimeType(time.Now().Unix())
+	tti.EventStatus = ieee20305.EventStatus{}
+	reply, flags := set+"/rsp", ieee20305.HexBinary8{schedule.RespondReceived | schedule.RespondSpecific}
+	tti.ReplyTo, tti.ResponseRequired = &reply, &flags
+	if _, err := a.Create(ctx, rc+"/tti", &csipaus.TimeTariffInterval{TimeTariffInterval: *tti, RateComponentLink: ieee20305.RateComponentLink{Link: ieee20305.Link{Href: rc}}}, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	got := make(chan schedule.Transition, 16)
+	ag, err := agent.New(agent.Config{
+		Client: env.client(t, dev, csipaus.Codec{}), Identity: client.IdentityOf(dev.Leaf),
+		PollRate: 20 * time.Millisecond, Backoff: ieee20305.ExponentialBackoff{Initial: 10 * time.Millisecond},
+		OnTimeTariffInterval: func(_ context.Context, tr schedule.Transition) error {
+			select {
+			case got <- tr:
+			default:
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run(t, ag)
+	eventually(t, "the tariff interval to be active", func() bool { return len(ag.Active(agent.Pricing)) == 1 })
+	select {
+	case tr := <-got:
+		if _, ok := tr.Event.Value.(*csipaus.TimeTariffInterval); !ok {
+			t.Errorf("OnTimeTariffInterval got %T", tr.Event.Value)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("OnTimeTariffInterval was not called")
+	}
+	eventually(t, "the PriceResponses", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return has(responses, schedule.ResponseReceived, schedule.ResponseStarted)
+	})
 }

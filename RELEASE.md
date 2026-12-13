@@ -22,11 +22,27 @@ of a CSIP-AUS server was skipped and `OnTimeTariffInterval` never called.
 
 - agent: pricing takes a TariffProfile a profile's document embeds
   (`csipaus.TariffProfile`), as the scheduler already takes the events
-  of a profile. Regression test: `TestPricingOfAProfile` failed on
-  v0.18.0 with "*csipaus.TariffProfile: [] false <nil>"; with an agent of
-  the CSIP-AUS profile against ANU's Envoy (ieee20305-interop v0.4.4,
-  csip-aus fixture) the active import and export intervals and their
-  prices now reach `OnTimeTariffInterval`, where none did.
+  of a profile. With an agent of the CSIP-AUS profile against ANU's Envoy
+  (ieee20305-interop v0.4.4, csip-aus fixture) the active import and
+  export intervals and their prices now reach `OnTimeTariffInterval`,
+  where none did. The agent does not read the CombinedTimeTariffIntervalList
+  that CSIP-AUS adds to a TariffProfile (INTEROPERABILITY.md).
+
+### Tests
+
+- agent `TestPricingOfAProfile`: the TariffProfile of IEEE 2030.5 and that
+  of CSIP-AUS are pricing programs, a nil one and other documents are not.
+  It failed on v0.18.0 with "*csipaus.TariffProfile: [] false <nil>".
+- e2e `TestCSIPAUSPricing`: a CSIP-AUS agent against this module's server
+  configured for CSIP-AUS (`csipserver.Configure`) schedules a tariff
+  interval active now, calls `OnTimeTariffInterval` with its
+  `*csipaus.TimeTariffInterval` and posts its PriceResponses. On v0.18.0 no
+  interval became active.
+- interop `poll-pricing`: when the fixture has a tariff interval active
+  from the start, an agent of this module on the device schedules it
+  (`checkAgentActive`, which `poll-controls` now uses for DER too). Against
+  Envoy with the csip-aus fixture of ieee20305-interop v0.4.6 it failed on
+  v0.18.0 ("the agent has no active event of Pricing") and passes now.
 
 ---
 

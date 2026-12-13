@@ -77,7 +77,7 @@ exist in one edition only (`InEdition`) are served to that edition only.
 | Profile | Support |
 |---------|---------|
 | CSIP (California) | ✅ The DER programs, controls and responses CSIP requires are those of the base standard; tested with the `csip` fixture of ieee20305-interop |
-| CSIP-AUS v1.3 (Australia) | ✅ The types of the CSIP-AUS schemas (`csipaus`), site limits and DOE modes, the ConnectionPoint of each EndDevice, CSIP-AUS tariffs (`csipserver`, `csipclient`) |
+| CSIP-AUS v1.3 (Australia) | ✅ The types of the CSIP-AUS schemas (`csipaus`), site limits and DOE modes, the ConnectionPoint of each EndDevice, CSIP-AUS tariffs (`csipserver`, `csipclient`), which the agent schedules as IEEE 2030.5's (`poll-pricing` against Envoy, `csip-aus` fixture). The agent does not read the CombinedTimeTariffIntervalList of a CSIP-AUS TariffProfile |
 
 ## Decisions
 

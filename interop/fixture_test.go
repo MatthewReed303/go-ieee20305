@@ -147,6 +147,21 @@ func bakedFixture(t *testing.T, img, name string) fixture {
 	return f
 }
 
+// tariffActiveNow reports whether a tariff interval of the fixture applies
+// from the start of the server.
+func (f fixture) tariffActiveNow() bool {
+	for _, tp := range f.Tariffs {
+		for _, rc := range tp.RateComponents {
+			for _, i := range rc.TimeTariffIntervals {
+				if i.Start == 0 && i.Duration > 0 {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // csipAUS reports whether a fixture is of CSIP-AUS: its controls set site
 // limits.
 func (f fixture) csipAUS() bool {

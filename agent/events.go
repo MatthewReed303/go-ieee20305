@@ -545,9 +545,6 @@ func (a *Agent) respond(ctx context.Context, set *eventSet, t schedule.Transitio
 	return a.postResponse(ctx, pendingResponse{href: *replyTo, doc: doc, fs: set.fs, status: status})
 }
 
-// field returns the field name of the struct v (through embedding), or nil
-// when it has none: event types of profiles may lack what IEEE 2030.5's
-// have.
 // tariffProfile is the TariffProfile v is, or the one the document of a
 // profile embeds (the TariffProfile of CSIP-AUS).
 func tariffProfile(v any) (*ieee20305.TariffProfile, bool) {
@@ -565,6 +562,9 @@ func tariffProfile(v any) (*ieee20305.TariffProfile, bool) {
 	return f.Addr().Interface().(*ieee20305.TariffProfile), true
 }
 
+// field returns the field name of the struct v (through embedding), or nil
+// when it has none: event types of profiles may lack what IEEE 2030.5's
+// have.
 func field(v reflect.Value, name string) any {
 	f := v.FieldByName(name)
 	if !f.IsValid() || !f.CanInterface() {

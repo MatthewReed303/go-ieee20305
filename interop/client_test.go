@@ -172,21 +172,7 @@ func clientScenario(t *testing.T, img string, caps capabilities, version, fx str
 		t.Run("active", func(t *testing.T) { checkActiveControls(ctx, t, c, ed, f) })
 		// The agent of this module, on the same device: it starts, and
 		// schedules the fixture's control that applies now.
-		a, err := agent.New(agent.Config{Client: c, Identity: id, PIN: f.Device.PIN, VerifyPIN: true})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer a.Close()
-		if err := a.Start(ctx); err != nil {
-			t.Fatal(err)
-		}
-		deadline := time.Now().Add(30 * time.Second)
-		for len(a.Active(agent.DER)) == 0 && time.Now().Before(deadline) {
-			time.Sleep(100 * time.Millisecond)
-		}
-		if len(a.Active(agent.DER)) == 0 {
-			t.Errorf("the agent has no active DERControl; events %+v", a.Events(agent.DER))
-		}
+		checkAgentActive(ctx, t, c, id, f, agent.DER)
 	})
 
 	run("report", func(t *testing.T) {
@@ -260,6 +246,11 @@ func clientScenario(t *testing.T, img string, caps capabilities, version, fx str
 
 	run("poll-pricing", func(t *testing.T) {
 		checkPricing(ctx, t, c, dcap, ed, f)
+		// The agent of this module schedules the fixture's tariff
+		// intervals that apply now, those of a profile (CSIP-AUS) too.
+		if f.tariffActiveNow() {
+			checkAgentActive(ctx, t, c, id, f, agent.Pricing)
+		}
 	})
 
 	run("subscribe", func(t *testing.T) {
@@ -555,6 +546,27 @@ func checkDER(ctx context.Context, t *testing.T, c *client.Client, ed *ieee20305
 	}
 	if want := f.DER.Settings.SetMaxW; int64(got.SetMaxW.Value) != want.Value || int8(got.SetMaxW.Multiplier) != want.Multiplier {
 		t.Errorf("DERSettings setMaxW %d*10^%d, want %d*10^%d", got.SetMaxW.Value, got.SetMaxW.Multiplier, want.Value, want.Multiplier)
+	}
+}
+
+// checkAgentActive starts an agent of this module on the device id, and
+// waits for an event of the function set fs to be active.
+func checkAgentActive(ctx context.Context, t *testing.T, c *client.Client, id client.Identity, f fixture, fs agent.FunctionSet) {
+	t.Helper()
+	a, err := agent.New(agent.Config{Client: c, Identity: id, PIN: f.Device.PIN, VerifyPIN: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	if err := a.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for len(a.Active(fs)) == 0 && time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+	}
+	if len(a.Active(fs)) == 0 {
+		t.Errorf("the agent has no active event of %v; events %+v", fs, a.Events(fs))
 	}
 }
 

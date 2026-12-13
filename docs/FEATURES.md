@@ -58,7 +58,7 @@ every row marked tested names an interop operation the suite runs.
 | CSIP-AUS: site limits, DOE modes, ConnectionPoint (`csipaus`) | ✅ | ✅ | `TestCSIPAUS`, `TestCSIPClientErrors` | ✅ tested | — | — | ✅ tested | — | `poll-controls`, `put-der` |
 | **Other function sets** | | | | | | | | | |
 | Metering mirrors (MirrorUsagePoint, readings) | ✅ | ✅ | `TestMirrorMetering`, `TestFlowPolicy` | ✅ tested | ✅ tested | ✅ tested | ✅ tested | ⚠ bug ⁵ | `report` |
-| Pricing: TariffProfile, RateComponent, TimeTariffInterval, ConsumptionTariffInterval | ✅ | ✅ | `TestEventFunctionSets` | ✅ tested | — | — | ✅ tested | — | `poll-pricing` |
+| Pricing: TariffProfile, RateComponent, TimeTariffInterval, ConsumptionTariffInterval | ✅ | ✅ | `TestEventFunctionSets`, `TestCSIPAUSPricing` | ✅ tested | — | — | ✅ tested | — | `poll-pricing` |
 | Demand response and load control (EndDeviceControl) | ✅ | ✅ | `TestEventFunctionSets` | — | · | · | · | ◐ ⁶ | |
 | Messaging (TextMessage) | ✅ | ✅ | `TestEventFunctionSets` | — | ◐ ³ | · | — | — | |
 | Flow reservation | ✅ | ✅ | `TestFilesAndFlowReservation`, `TestFlowPolicy` | — | ✅ tested | ✅ tested | — | — | `flow-reservation` |
