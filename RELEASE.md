@@ -8,7 +8,7 @@ notes in [tlsccm/RELEASE.md](tlsccm/RELEASE.md).
 
 ## v0.18.1
 
-**Date:** unreleased
+**Date:** 2026-12-13
 **Previous release:** v0.18.0
 
 ### Summary
